@@ -2,9 +2,19 @@ name: CI
 
 on:
   pull_request:
+    # `labeled` so that adding the `bench` label runs the benchmark job on a PR.
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches:
       - main
+  workflow_dispatch:
+
+# Build placement policy (noetl/ai-meta agents/rules/build-placement.md): GitHub
+# Actions runs lightweight checks; heavy builds/benchmarks run on our own machines
+# (AMD box for linux/amd64, Mac Studio for Apple Silicon).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust:
@@ -16,6 +26,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       # Every declared build target must resolve to a git-TRACKED file.
       #
@@ -48,9 +61,15 @@ jobs:
   # regression, so it cannot fail the day the drain path is improved.
   bench:
     runs-on: ubuntu-latest
+    # Benchmarks run on main, on manual dispatch, and on PRs labelled `bench`, not
+    # on every PR push. Local equivalent (AMD box): cargo bench -p ehdb-feed --bench drain
+    if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'bench') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Short sampling: this job exists to catch shape regressions and panics in
       # the measured regions, not to publish precise figures. The numbers in
       # docs/measures/ are taken deliberately, on a named machine.
