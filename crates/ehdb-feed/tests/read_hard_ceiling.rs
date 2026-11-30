@@ -12,6 +12,30 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 
+/// Restores `EHDB_READ_HARD_CEILING_MS` when dropped, including on panic.
+struct RestoreCeilingEnv {
+    prev: Option<String>,
+}
+
+impl RestoreCeilingEnv {
+    fn set(value: &str) -> Self {
+        let prev = std::env::var("EHDB_READ_HARD_CEILING_MS").ok();
+        // SAFETY: restored by Drop, including on panic.
+        unsafe { std::env::set_var("EHDB_READ_HARD_CEILING_MS", value) };
+        Self { prev }
+    }
+}
+
+impl Drop for RestoreCeilingEnv {
+    fn drop(&mut self) {
+        // SAFETY: pairing the set this test performed in `set`.
+        match self.prev.take() {
+            Some(v) => unsafe { std::env::set_var("EHDB_READ_HARD_CEILING_MS", v) },
+            None => unsafe { std::env::remove_var("EHDB_READ_HARD_CEILING_MS") },
+        }
+    }
+}
+
 /// A peer that accepts, reads the request, and then goes silent forever —
 /// alive at the TCP layer, stuck at the application layer.
 async fn silent_peer() -> (String, tokio::task::JoinHandle<()>) {
@@ -32,8 +56,12 @@ async fn silent_peer() -> (String, tokio::task::JoinHandle<()>) {
 /// The claim loop must return an error within a bounded time instead of parking.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_silent_coordinator_surfaces_as_an_error_instead_of_parking() {
-    // SAFETY: values are restored below; this test owns them for its duration.
-    unsafe { std::env::set_var("EHDB_READ_HARD_CEILING_MS", "600") };
+    let _guard = RestoreCeilingEnv::set("600");
+    assert_eq!(
+        ehdb_feed::hard_read_ceiling(),
+        Some(Duration::from_millis(600)),
+        "the test must actually arm a 600 ms ceiling; otherwise the 20 s bound is meaningless"
+    );
 
     let (addr, _h) = silent_peer().await;
     let mut c = ehdb_feed::claim::ClaimClient::connect_with_heartbeat(
@@ -45,15 +73,14 @@ async fn a_silent_coordinator_surfaces_as_an_error_instead_of_parking() {
     .await
     .expect("connect");
 
-    // Generous outer bound: the point is that it returns AT ALL. Pre-fix this
-    // future never resolves and the test hangs until the harness kills it.
+    // Generous outer bound well above the 600 ms ceiling: the point is that it
+    // returns AT ALL. Pre-fix this future never resolves and the test hangs
+    // until the harness kills it. Assert on the error, not on elapsed time.
     let got = tokio::time::timeout(
         Duration::from_secs(20),
         c.claim_next::<ehdb_l0::EventRecord>(),
     )
     .await;
-
-    unsafe { std::env::remove_var("EHDB_READ_HARD_CEILING_MS") };
 
     let inner = got.expect(
         "claim_next parked past the outer bound — the hard ceiling did not fire (ai-meta#297)",
@@ -66,30 +93,9 @@ async fn a_silent_coordinator_surfaces_as_an_error_instead_of_parking() {
     );
 }
 
-/// The ceiling must be armed by default. If this reads None the fix is inert.
-#[test]
-fn the_ceiling_is_armed_by_default() {
-    let prev = std::env::var("EHDB_READ_HARD_CEILING_MS").ok();
-    // SAFETY: restored below.
-    unsafe { std::env::remove_var("EHDB_READ_HARD_CEILING_MS") };
-    assert!(
-        ehdb_feed::hard_read_ceiling().is_some(),
-        "the hard read ceiling must be on by default; an unbounded park is the bug"
-    );
-    unsafe { std::env::set_var("EHDB_READ_HARD_CEILING_MS", "not-a-number") };
-    assert_eq!(
-        ehdb_feed::hard_read_ceiling(),
-        Some(ehdb_feed::DEFAULT_READ_HARD_CEILING),
-        "a typo must land on the armed default, never on unbounded"
-    );
-    unsafe { std::env::set_var("EHDB_READ_HARD_CEILING_MS", "0") };
-    assert_eq!(
-        ehdb_feed::hard_read_ceiling(),
-        None,
-        "0 is the deliberate operator opt-out"
-    );
-    match prev {
-        Some(v) => unsafe { std::env::set_var("EHDB_READ_HARD_CEILING_MS", v) },
-        None => unsafe { std::env::remove_var("EHDB_READ_HARD_CEILING_MS") },
-    }
-}
+// `the_ceiling_is_armed_by_default` lives in `read_hard_ceiling_default.rs`.
+// It mutates EHDB_READ_HARD_CEILING_MS, and the test harness runs tests in one
+// binary on parallel threads: when it overlapped the test above, its restore
+// step clobbered the "600" set there, the demote read the 300 s default (or
+// "0" = disarmed), and the 20 s outer bound elapsed (CI run 46286026409).
+// A separate test file is a separate process, so the env is not shared.
