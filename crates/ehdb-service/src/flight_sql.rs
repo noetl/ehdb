@@ -641,7 +641,6 @@ impl FlightSqlStreamLifetime {
     fn expire(&self) {
         self.expired
             .store(true, std::sync::atomic::Ordering::Release);
-        self.release();
         self.waker.wake();
     }
 
@@ -650,9 +649,10 @@ impl FlightSqlStreamLifetime {
     }
 }
 
-/// Keeps the concurrency permit for the complete lazy response lifetime and
-/// independently expires it at the request deadline, even if downstream stops
-/// polling because a client has stalled.
+/// Keeps the concurrency permit for the complete lazy response lifetime. The
+/// deadline task marks the stream expired and wakes it, but only polling or
+/// dropping the stream releases the permit. This is important under HTTP/2
+/// backpressure, where Hyper may not poll a stalled application stream.
 struct LimitedFlightDataStream {
     inner: Option<FlightDataStream>,
     lifetime: Arc<FlightSqlStreamLifetime>,
@@ -841,9 +841,18 @@ impl FlightSqlService for FlightSqlProjectionService {
 ///
 /// The defaults match the Arrow Flight scan server
 /// ([`crate::LocalArrowFlightServerConfig`]): 16 MiB messages each way and 64
-/// concurrent requests. The concurrency cap is applied both to handler futures
-/// per connection and to active `DoGet` response streams service-wide; the row
-/// cap ([`MAX_LIMIT`]) bounds the work any single request can do.
+/// concurrent requests. The concurrency cap is applied to handler futures and
+/// HTTP/2 streams per connection, and to active `DoGet` response streams
+/// service-wide; the row cap ([`MAX_LIMIT`]) bounds the work any single request
+/// can do.
+///
+/// A `DoGet` permit is retained until its response stream is finished or
+/// dropped. A deadline marks a stalled stream expired so its next poll returns
+/// `DEADLINE_EXCEEDED`, but does not recycle the permit while transport
+/// backpressure prevents that poll. Consequently stalled responsive peers stay
+/// bounded by both the per-connection HTTP/2 cap and the service-wide permit
+/// cap. HTTP/2 and TCP keepalives make dead peers tear down at the transport,
+/// which drops their streams and returns the permits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlightSqlServeLimits {
     pub max_decoding_message_size: usize,
@@ -853,6 +862,10 @@ pub struct FlightSqlServeLimits {
     /// streams unbounded in time.
     pub request_timeout: Option<std::time::Duration>,
 }
+
+const FLIGHT_SQL_HTTP2_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+const FLIGHT_SQL_HTTP2_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const FLIGHT_SQL_TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Default for FlightSqlServeLimits {
     fn default() -> Self {
@@ -880,6 +893,11 @@ impl FlightSqlServeLimits {
         if self.max_concurrent_requests_per_connection == 0 {
             return Err(EhdbError::InvalidState(
                 "Flight SQL max concurrent requests must be greater than zero".to_string(),
+            ));
+        }
+        if u32::try_from(self.max_concurrent_requests_per_connection).is_err() {
+            return Err(EhdbError::InvalidState(
+                "Flight SQL max concurrent requests must fit the HTTP/2 u32 limit".to_string(),
             ));
         }
         if self.request_timeout == Some(std::time::Duration::ZERO) {
@@ -939,24 +957,68 @@ pub async fn serve_with_limits<F>(
 where
     F: Future<Output = ()> + Send,
 {
-    use arrow_flight::flight_service_server::FlightServiceServer;
-    use tonic::transport::Server;
-
     limits.validate()?;
     check_bind(&service, addr)?;
 
     let service = service.with_serve_limits(limits);
-    let flight = FlightServiceServer::new(service)
-        .max_decoding_message_size(limits.max_decoding_message_size)
-        .max_encoding_message_size(limits.max_encoding_message_size);
-    let mut builder = Server::builder()
-        .concurrency_limit_per_connection(limits.max_concurrent_requests_per_connection);
+    let (_, incoming) = bind_flight_sql_transport(addr).await?;
+    serve_configured_with_incoming(service, limits, incoming, shutdown).await
+}
+
+async fn bind_flight_sql_transport(
+    addr: SocketAddr,
+) -> Result<(SocketAddr, tonic::transport::server::TcpIncoming)> {
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|err| EhdbError::Storage(format!("bind Flight SQL projection service: {err}")))?;
+    let local_addr = listener.local_addr().map_err(|err| {
+        EhdbError::Storage(format!("read Flight SQL projection service address: {err}"))
+    })?;
+    let incoming = tonic::transport::server::TcpIncoming::from_listener(
+        listener,
+        true,
+        Some(FLIGHT_SQL_TCP_KEEPALIVE),
+    )
+    .map_err(|err| {
+        EhdbError::Storage(format!(
+            "create Flight SQL projection service transport: {err}"
+        ))
+    })?;
+    Ok((local_addr, incoming))
+}
+
+fn flight_sql_transport_builder(limits: FlightSqlServeLimits) -> tonic::transport::Server {
+    let max_concurrent_streams = u32::try_from(limits.max_concurrent_requests_per_connection)
+        .expect("validated Flight SQL HTTP/2 stream limit must fit u32");
+    let mut builder = tonic::transport::Server::builder()
+        .concurrency_limit_per_connection(limits.max_concurrent_requests_per_connection)
+        .max_concurrent_streams(max_concurrent_streams)
+        .http2_keepalive_interval(Some(FLIGHT_SQL_HTTP2_KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(FLIGHT_SQL_HTTP2_KEEPALIVE_TIMEOUT))
+        .tcp_keepalive(Some(FLIGHT_SQL_TCP_KEEPALIVE));
     if let Some(timeout) = limits.request_timeout {
         builder = builder.timeout(timeout);
     }
     builder
+}
+
+async fn serve_configured_with_incoming<F>(
+    service: FlightSqlProjectionService,
+    limits: FlightSqlServeLimits,
+    incoming: tonic::transport::server::TcpIncoming,
+    shutdown: F,
+) -> Result<()>
+where
+    F: Future<Output = ()> + Send,
+{
+    use arrow_flight::flight_service_server::FlightServiceServer;
+
+    let flight = FlightServiceServer::new(service)
+        .max_decoding_message_size(limits.max_decoding_message_size)
+        .max_encoding_message_size(limits.max_encoding_message_size);
+    flight_sql_transport_builder(limits)
         .add_service(flight)
-        .serve_with_shutdown(addr, shutdown)
+        .serve_with_incoming_shutdown(incoming, shutdown)
         .await
         .map_err(|err| EhdbError::Storage(format!("serve Flight SQL projection service: {err}")))
 }
@@ -1121,7 +1183,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stalled_response_stream_expires_and_releases_its_permit() {
+    async fn expired_response_stream_holds_its_permit_until_polled() {
         let timeout = std::time::Duration::from_millis(40);
         let service = FlightSqlProjectionService::new_local_reference(empty_model())
             .with_serve_limits(stream_limits(1, Some(timeout)));
@@ -1136,17 +1198,121 @@ mod tests {
             .into_inner();
         assert_eq!(semaphore.available_permits(), 0);
 
-        // Do not poll the stream until after its total deadline. The separate
-        // deadline task must release the permit even for a stalled consumer.
+        // A deadline may mark and wake a stalled stream, but must not recycle
+        // its capacity before the transport polls or drops the stream.
         tokio::time::sleep(timeout + std::time::Duration::from_millis(40)).await;
-        assert_eq!(semaphore.available_permits(), 1);
+        assert_eq!(semaphore.available_permits(), 0);
         let error = response_stream
             .next()
             .await
             .expect("timed-out stream should report an error")
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(semaphore.available_permits(), 1);
         assert!(response_stream.next().await.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transport_stalled_client_retains_capacity_until_stream_drop() {
+        use arrow_flight::flight_service_client::FlightServiceClient;
+
+        // Many rows of 8 KiB each: about 8 MiB in total, so the encoder emits
+        // several FlightData messages. A single message could be pulled
+        // whole into the transport buffer, which ends the application stream
+        // and returns the permit before any backpressure is reached.
+        const ROW_BYTES: usize = 8 * 1024;
+        const ROWS: usize = 1000;
+        const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+        const OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let model: Arc<dyn ProjectionReadModel> = Arc::new(FakeModel {
+            rows: (0..ROWS)
+                .map(|i| {
+                    row(
+                        &format!("{i:06}{}", "x".repeat(ROW_BYTES)),
+                        "RUNNING",
+                        false,
+                    )
+                })
+                .collect(),
+        });
+        let limits = stream_limits(1, Some(REQUEST_TIMEOUT));
+        let service =
+            FlightSqlProjectionService::new_local_reference(model).with_serve_limits(limits);
+        let semaphore = Arc::clone(&service.stream_controls.semaphore);
+        let (addr, incoming) = bind_flight_sql_transport("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_configured_with_incoming(
+            service,
+            limits,
+            incoming,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        ));
+
+        let channel = tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+                .unwrap()
+                .initial_stream_window_size(Some(1024))
+                .initial_connection_window_size(Some(1024))
+                .connect(),
+        )
+        .await
+        .expect("client connection should not stall")
+        .expect("client should connect to the loopback Flight SQL server");
+        let mut client = FlightServiceClient::new(channel);
+        let ticket = statement_ticket("SELECT execution_id FROM executions LIMIT 1000");
+        let first_response = tokio::time::timeout(OPERATION_TIMEOUT, client.do_get(ticket.clone()))
+            .await
+            .expect("first DoGet should return response headers")
+            .expect("first DoGet should succeed");
+        let first_stream = first_response.into_inner();
+        assert_eq!(semaphore.available_permits(), 0);
+
+        // Do not poll the response. Its multi-message response exceeds the tiny
+        // client flow-control window, so Hyper cannot finish the application
+        // stream. Expiry must not return the permit in that state.
+        tokio::time::sleep(REQUEST_TIMEOUT + std::time::Duration::from_millis(200)).await;
+        assert_eq!(semaphore.available_permits(), 0);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                client.do_get(ticket.clone()),
+            )
+            .await
+            .is_err(),
+            "the HTTP/2 stream cap must hold a further request behind the stalled stream"
+        );
+        assert_eq!(
+            semaphore.available_permits(),
+            0,
+            "the expired stalled stream must still consume service-wide capacity"
+        );
+
+        drop(first_stream);
+        let returned_permit =
+            tokio::time::timeout(OPERATION_TIMEOUT, Arc::clone(&semaphore).acquire_owned())
+                .await
+                .expect("dropping the client stream should return capacity")
+                .expect("stream semaphore should remain open");
+        drop(returned_permit);
+
+        let recovered = tokio::time::timeout(OPERATION_TIMEOUT, client.do_get(ticket))
+            .await
+            .expect("a new DoGet should proceed after the stalled stream is dropped")
+            .expect("the recovered DoGet should succeed");
+        drop(recovered);
+
+        shutdown_tx.send(()).unwrap();
+        tokio::time::timeout(OPERATION_TIMEOUT, server)
+            .await
+            .expect("Flight SQL server should shut down")
+            .expect("Flight SQL server task should not panic")
+            .expect("Flight SQL server should exit cleanly");
     }
 
     struct SlowModel {
