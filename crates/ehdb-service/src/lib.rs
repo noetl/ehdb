@@ -307,9 +307,12 @@ impl FlightScanGrantPolicy {
                     &request.table_name,
                 ) {
                     Ok(table_id) => table_id,
+                    // No table (and so no grant) can exist under an id that
+                    // cannot be derived, so answer exactly like a missing
+                    // grant instead of surfacing a server error.
                     Err(_) => {
-                        return Some(Status::internal(
-                            "EHDB Flight table identity could not be resolved",
+                        return Some(Status::permission_denied(
+                            "EHDB Flight principal is not granted scan access",
                         ))
                     }
                 };
@@ -8523,12 +8526,23 @@ mod tests {
 
         let missing_table = ScanLatestTableRequest {
             table_name: TableName::new("missing-table").unwrap(),
-            ..request
+            ..request.clone()
         };
         let hidden = policy
             .authorize_catalog_grant(&metadata, &runtime, &missing_table)
             .unwrap();
         assert_eq!(hidden.code(), tonic::Code::PermissionDenied);
+
+        // A valid table name whose derived table id exceeds the identifier
+        // limit can never exist; it must look like any other missing grant.
+        let underivable_table = ScanLatestTableRequest {
+            table_name: TableName::new("t".repeat(128)).unwrap(),
+            ..request
+        };
+        let underivable = policy
+            .authorize_catalog_grant(&metadata, &runtime, &underivable_table)
+            .unwrap();
+        assert_eq!(underivable.code(), tonic::Code::PermissionDenied);
 
         drop(store);
         fs::remove_file(log_path).unwrap();
