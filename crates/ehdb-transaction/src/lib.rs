@@ -46,6 +46,18 @@ pub enum Mutation {
     Storage(StorageMutation),
 }
 
+/// Catalog mutations recorded in the transaction journal.
+///
+/// The enum is externally tagged (`{"DropTable": {...}}`), so variants are
+/// persisted by name. Journal compatibility rules:
+///
+/// - Only append new variants; never rename, remove or reshape an existing
+///   one, or journals already on disk stop replaying.
+/// - Adding a variant is forward-compatible only: a newer binary replays any
+///   older journal, but an older binary cannot open a journal that contains a
+///   variant it does not know. `DropTable` and `RevokeScan` were added after
+///   `CreateTable`/`CommitSnapshot`/`GrantScan`; once either is written, the
+///   store can no longer be downgraded to a binary that predates them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum CatalogMutation {
@@ -64,9 +76,11 @@ pub enum CatalogMutation {
         table_id: TableId,
         principal: PrincipalId,
     },
+    /// Not readable by binaries that predate it (no downgrade once written).
     DropTable {
         table_id: TableId,
     },
+    /// Not readable by binaries that predate it (no downgrade once written).
     RevokeScan {
         table_id: TableId,
         principal: PrincipalId,
