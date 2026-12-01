@@ -13,12 +13,7 @@ pub struct ObjectPath(String);
 impl ObjectPath {
     pub fn new(path: impl Into<String>) -> Result<Self> {
         let path = path.into();
-        let safe = !path.is_empty()
-            && !path.starts_with('/')
-            && !path.contains("..")
-            && path
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '_' | '-' | '.'));
+        let safe = Self::is_safe(&path);
 
         if safe {
             Ok(Self(path))
@@ -29,6 +24,41 @@ impl ObjectPath {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Validate an object path read from persisted data written by an older
+    /// EHDB version.
+    ///
+    /// Older versions allowed empty and `.` segments. Journal replay accepts
+    /// those historical values so tightening [`Self::new`] does not make an
+    /// existing store unopenable. New callers must use [`Self::new`].
+    #[doc(hidden)]
+    pub fn validate_persisted(&self) -> Result<()> {
+        let path = self.as_str();
+        let legacy_safe = !path.is_empty()
+            && !path.starts_with('/')
+            && !path.contains("..")
+            && Self::has_safe_characters(path);
+
+        if Self::is_safe(path) || legacy_safe {
+            Ok(())
+        } else {
+            Err(EhdbError::Storage(format!("unsafe object path: {path}")))
+        }
+    }
+
+    fn is_safe(path: &str) -> bool {
+        !path.is_empty()
+            && !path.starts_with('/')
+            && Self::has_safe_characters(path)
+            && path
+                .split('/')
+                .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+    }
+
+    fn has_safe_characters(path: &str) -> bool {
+        path.chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '_' | '-' | '.'))
     }
 }
 
@@ -1233,7 +1263,19 @@ mod tests {
     #[test]
     fn rejects_unsafe_object_paths() {
         assert!(ObjectPath::new("../secret").is_err());
+        assert!(ObjectPath::new("./secret").is_err());
+        assert!(ObjectPath::new("tenant-a/../secret").is_err());
+        assert!(ObjectPath::new("tenant-a/./object").is_err());
+        assert!(ObjectPath::new("tenant-a//object").is_err());
+        assert!(ObjectPath::new("tenant-a/object/").is_err());
         assert!(ObjectPath::new("/absolute/path").is_err());
         assert!(ObjectPath::new("tenant a/object").is_err());
+    }
+
+    #[test]
+    fn allows_two_dots_inside_an_object_path_segment() {
+        let path = ObjectPath::new("tenant-a/system/a..b.arrow").unwrap();
+
+        assert_eq!(path.as_str(), "tenant-a/system/a..b.arrow");
     }
 }
