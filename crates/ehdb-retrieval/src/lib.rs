@@ -260,6 +260,14 @@ impl InMemoryRetrievalCatalog {
             .ok_or_else(|| EhdbError::NotFound(format!("{chunk_id}.{model_id}")))
     }
 
+    /// Searches embeddings with an exact brute-force cosine scan.
+    ///
+    /// This scans every document and embedding and fully sorts the matching
+    /// hits. With `N` documents, `E` embeddings, `D` scoped document ids,
+    /// vector width `V`, and `H` hits, the worst-case work is
+    /// `O(N + E * (D + V) + H log H)`. It is intended for the bounded,
+    /// projection-scoped candidate sets described in `docs/SCOPE.md`, not
+    /// unbounded corpus-wide search.
     pub fn search_similar(&self, request: VectorSearch) -> Result<Vec<VectorSearchHit>> {
         if request.limit == 0 {
             return Err(EhdbError::InvalidState(
@@ -306,6 +314,13 @@ impl InMemoryRetrievalCatalog {
         Ok(hits)
     }
 
+    /// Searches chunk text with an exact brute-force substring scan.
+    ///
+    /// This scans every document and chunk and fully sorts the matching hits.
+    /// With `N` documents, `C` chunks, `D` scoped document ids, total scanned
+    /// text length `T`, and `H` hits, the worst-case work is
+    /// `O(N + C * D + T + H log H)`. It is intended for bounded,
+    /// projection-scoped candidate sets rather than general full-text search.
     pub fn search_text(&self, request: TextSearch) -> Result<Vec<TextSearchHit>> {
         let query = normalized_text_query(&request.query)?;
         if request.limit == 0 {
@@ -348,6 +363,19 @@ impl InMemoryRetrievalCatalog {
         Ok(hits)
     }
 
+    /// Searches embeddings and chunk text with exact brute-force scans.
+    ///
+    /// Vector similarity and text match counts are independently min-max
+    /// normalized to `[0, 1]` over the query's candidates before applying the
+    /// requested weights. A component whose candidate scores are all equal is
+    /// normalized to `0.0` because it supplies no ranking signal. The hit's
+    /// `vector_score` and `text_match_count` retain their raw values, while
+    /// `combined_score` contains the weighted normalized score.
+    ///
+    /// With `N` documents, `E` embeddings, `D` scoped document ids, vector
+    /// width `V`, total scanned text length `T`, and `H` hits, the worst-case
+    /// work is `O(N + E * (D + V) + T + H log H)`. It is intended for bounded,
+    /// projection-scoped candidate sets, not unbounded hybrid search.
     pub fn search_hybrid(&self, request: HybridSearch) -> Result<Vec<HybridSearchHit>> {
         let text_query = normalized_text_query(&request.text_query)?;
         validate_search_limit("hybrid search", request.limit)?;
@@ -374,9 +402,9 @@ impl InMemoryRetrievalCatalog {
                 }
                 let vector_score = cosine_similarity(&request.query, &embedding.vector, query_norm);
                 let text_match_count = count_text_matches(&chunk.text, &text_query);
-                let combined_score = request.vector_weight * vector_score
-                    + request.text_weight * text_match_count as f32;
-                if combined_score == 0.0 {
+                let has_weighted_signal = (request.vector_weight > 0.0 && vector_score != 0.0)
+                    || (request.text_weight > 0.0 && text_match_count > 0);
+                if !has_weighted_signal {
                     return None;
                 }
                 Some(HybridSearchHit {
@@ -384,10 +412,12 @@ impl InMemoryRetrievalCatalog {
                     embedding: embedding.clone(),
                     vector_score,
                     text_match_count,
-                    combined_score,
+                    combined_score: 0.0,
                 })
             })
             .collect();
+
+        normalize_hybrid_scores(&mut hits, request.vector_weight, request.text_weight);
 
         hits.sort_by(|left, right| {
             right
@@ -475,6 +505,38 @@ fn validate_hybrid_weights(vector_weight: f32, text_weight: f32) -> Result<()> {
 
 fn count_text_matches(text: &str, normalized_query: &str) -> usize {
     text.to_lowercase().matches(normalized_query).count()
+}
+
+fn normalize_hybrid_scores(hits: &mut [HybridSearchHit], vector_weight: f32, text_weight: f32) {
+    let Some(first) = hits.first() else {
+        return;
+    };
+
+    let mut min_vector = first.vector_score;
+    let mut max_vector = first.vector_score;
+    let mut min_text = first.text_match_count as f32;
+    let mut max_text = first.text_match_count as f32;
+    for hit in &hits[1..] {
+        min_vector = min_vector.min(hit.vector_score);
+        max_vector = max_vector.max(hit.vector_score);
+        let text_score = hit.text_match_count as f32;
+        min_text = min_text.min(text_score);
+        max_text = max_text.max(text_score);
+    }
+
+    for hit in hits {
+        let normalized_vector = min_max_normalize(hit.vector_score, min_vector, max_vector);
+        let normalized_text = min_max_normalize(hit.text_match_count as f32, min_text, max_text);
+        hit.combined_score = vector_weight * normalized_vector + text_weight * normalized_text;
+    }
+}
+
+fn min_max_normalize(score: f32, min: f32, max: f32) -> f32 {
+    if min == max {
+        0.0
+    } else {
+        (score - min) / (max - min)
+    }
 }
 
 fn validate_vector(label: &str, vector: &[f32]) -> Result<()> {
@@ -1108,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_search_combines_vector_and_text_scores() {
+    fn hybrid_search_normalizes_scores_before_applying_weights() {
         let mut catalog = InMemoryRetrievalCatalog::default();
         let tenant = TenantId::new("tenant-a").unwrap();
         let namespace = NamespaceName::new("knowledge").unwrap();
@@ -1120,28 +1182,21 @@ mod tests {
             "doc-hybrid",
             "txn-doc-hybrid",
         );
-        let text_match = register_chunk_with_text(
-            &mut catalog,
-            document.id.clone(),
-            "chunk-text-match",
-            0,
-            "retrieval retrieval lineage".to_string(),
-            "txn-chunk-text-match",
-        );
         let vector_match = register_chunk_with_text(
             &mut catalog,
-            document.id,
+            document.id.clone(),
             "chunk-vector-match",
-            1,
+            0,
             "lineage only".to_string(),
             "txn-chunk-vector-match",
         );
-        register_embedding(
+        let text_match = register_chunk_with_text(
             &mut catalog,
-            text_match.id.clone(),
-            &model,
-            vec![0.5, 0.5],
-            "txn-embedding-text-match",
+            document.id,
+            "chunk-text-match",
+            1,
+            "retrieval ".repeat(100),
+            "txn-chunk-text-match",
         );
         register_embedding(
             &mut catalog,
@@ -1150,8 +1205,38 @@ mod tests {
             vec![1.0, 0.0],
             "txn-embedding-vector-match",
         );
+        register_embedding(
+            &mut catalog,
+            text_match.id.clone(),
+            &model,
+            vec![0.0, 1.0],
+            "txn-embedding-text-match",
+        );
 
-        let hits = catalog
+        let vector_weighted = catalog
+            .search_hybrid(HybridSearch {
+                tenant: tenant.clone(),
+                namespace: namespace.clone(),
+                model_id: model.clone(),
+                query: vec![1.0, 0.0],
+                text_query: "retrieval".to_string(),
+                limit: 10,
+                vector_weight: 0.75,
+                text_weight: 0.25,
+            })
+            .unwrap();
+
+        assert_eq!(vector_weighted.len(), 2);
+        assert_eq!(
+            vector_weighted[0].chunk.id,
+            ChunkId::new("chunk-vector-match").unwrap()
+        );
+        assert_eq!(vector_weighted[0].vector_score, 1.0);
+        assert_eq!(vector_weighted[0].combined_score, 0.75);
+        assert_eq!(vector_weighted[1].text_match_count, 100);
+        assert_eq!(vector_weighted[1].combined_score, 0.25);
+
+        let text_weighted = catalog
             .search_hybrid(HybridSearch {
                 tenant,
                 namespace,
@@ -1159,20 +1244,117 @@ mod tests {
                 query: vec![1.0, 0.0],
                 text_query: "retrieval".to_string(),
                 limit: 10,
-                vector_weight: 1.0,
-                text_weight: 1.0,
+                vector_weight: 0.25,
+                text_weight: 0.75,
             })
             .unwrap();
 
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].chunk.id, ChunkId::new("chunk-text-match").unwrap());
-        assert_eq!(hits[0].text_match_count, 2);
-        assert!(hits[0].combined_score > hits[1].combined_score);
+        assert_eq!(text_weighted.len(), 2);
         assert_eq!(
-            hits[1].chunk.id,
-            ChunkId::new("chunk-vector-match").unwrap()
+            text_weighted[0].chunk.id,
+            ChunkId::new("chunk-text-match").unwrap()
         );
-        assert_eq!(hits[1].text_match_count, 0);
+        assert_eq!(text_weighted[0].combined_score, 0.75);
+        assert_eq!(text_weighted[1].combined_score, 0.25);
+    }
+
+    #[test]
+    fn hybrid_search_defines_ties_and_single_candidate_scores() {
+        let mut catalog = InMemoryRetrievalCatalog::default();
+        let (tenant, namespace) = ids();
+        let tied_model = EmbeddingModelId::new("model-tied").unwrap();
+        let single_model = EmbeddingModelId::new("model-single").unwrap();
+        let document = register_scoped_doc(
+            &mut catalog,
+            tenant.clone(),
+            namespace.clone(),
+            "doc-tied",
+            "txn-doc-tied",
+        );
+        let first_by_ordinal = register_chunk_with_text(
+            &mut catalog,
+            document.id.clone(),
+            "chunk-z",
+            0,
+            "retrieval".to_string(),
+            "txn-chunk-z",
+        );
+        let second_by_ordinal = register_chunk_with_text(
+            &mut catalog,
+            document.id,
+            "chunk-a",
+            1,
+            "retrieval".to_string(),
+            "txn-chunk-a",
+        );
+        register_embedding(
+            &mut catalog,
+            first_by_ordinal.id.clone(),
+            &tied_model,
+            vec![1.0, 0.0],
+            "txn-embedding-z-tied",
+        );
+        register_embedding(
+            &mut catalog,
+            second_by_ordinal.id,
+            &tied_model,
+            vec![1.0, 0.0],
+            "txn-embedding-a-tied",
+        );
+        register_embedding(
+            &mut catalog,
+            first_by_ordinal.id,
+            &single_model,
+            vec![1.0, 0.0],
+            "txn-embedding-z-single",
+        );
+
+        let tied_request = HybridSearch {
+            tenant: tenant.clone(),
+            namespace: namespace.clone(),
+            model_id: tied_model,
+            query: vec![1.0, 0.0],
+            text_query: "retrieval".to_string(),
+            limit: 10,
+            vector_weight: 0.25,
+            text_weight: 0.75,
+        };
+        let tied = catalog.search_hybrid(tied_request.clone()).unwrap();
+        let repeated = catalog.search_hybrid(tied_request).unwrap();
+
+        let ordered_ids: Vec<_> = tied.iter().map(|hit| hit.chunk.id.clone()).collect();
+        assert_eq!(
+            ordered_ids,
+            vec![
+                ChunkId::new("chunk-z").unwrap(),
+                ChunkId::new("chunk-a").unwrap()
+            ]
+        );
+        assert_eq!(
+            ordered_ids,
+            repeated
+                .iter()
+                .map(|hit| hit.chunk.id.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(tied.iter().all(|hit| hit.combined_score == 0.0));
+
+        let single = catalog
+            .search_hybrid(HybridSearch {
+                tenant,
+                namespace,
+                model_id: single_model,
+                query: vec![1.0, 0.0],
+                text_query: "retrieval".to_string(),
+                limit: 10,
+                vector_weight: 0.25,
+                text_weight: 0.75,
+            })
+            .unwrap();
+
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].chunk.id, ChunkId::new("chunk-z").unwrap());
+        assert_eq!(single[0].combined_score, 0.0);
     }
 
     #[test]
