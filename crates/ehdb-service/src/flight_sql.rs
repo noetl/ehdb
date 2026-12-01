@@ -36,7 +36,8 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
 
 use arrow_array::{BooleanArray, Int64Array, RecordBatch, StringArray, UInt64Array};
 use arrow_flight::{
@@ -50,7 +51,7 @@ use arrow_flight::{
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use ehdb_core::{EhdbError, Result};
 use ehdb_reference::{ExecutionStateView, ProjectionDriver};
-use futures_util::{stream, Stream, TryStreamExt};
+use futures_util::{stream, task::AtomicWaker, Stream, TryStreamExt};
 use prost::Message;
 use sqlparser::ast::{
     BinaryOperator, Expr, GroupByExpr, ObjectName, Query, Select, SelectItem, SetExpr, Statement,
@@ -58,6 +59,8 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 use tonic::{Request, Response, Status, Streaming};
 
 /// The single virtual table the MVP exposes: the execution-state read-model.
@@ -494,6 +497,7 @@ pub struct FlightSqlProjectionService {
     model: Arc<dyn ProjectionReadModel>,
     verifier: Arc<dyn ReadTokenVerifier>,
     require_auth: bool,
+    stream_controls: Arc<FlightSqlStreamControls>,
 }
 
 impl FlightSqlProjectionService {
@@ -504,6 +508,9 @@ impl FlightSqlProjectionService {
             model,
             verifier,
             require_auth: true,
+            stream_controls: Arc::new(
+                FlightSqlStreamControls::new(FlightSqlServeLimits::default()),
+            ),
         }
     }
 
@@ -514,7 +521,15 @@ impl FlightSqlProjectionService {
             model,
             verifier: Arc::new(AllowAllForLocalReference),
             require_auth: false,
+            stream_controls: Arc::new(
+                FlightSqlStreamControls::new(FlightSqlServeLimits::default()),
+            ),
         }
+    }
+
+    fn with_serve_limits(mut self, limits: FlightSqlServeLimits) -> Self {
+        self.stream_controls = Arc::new(FlightSqlStreamControls::new(limits));
+        self
     }
 
     fn authorize(
@@ -561,6 +576,198 @@ fn plan_and_schema(sql: &str) -> std::result::Result<(ProjectionQuery, SchemaRef
 type FlightDataStream =
     Pin<Box<dyn Stream<Item = std::result::Result<arrow_flight::FlightData, Status>> + Send>>;
 
+struct FlightSqlStreamControls {
+    semaphore: Arc<Semaphore>,
+    request_timeout: Option<std::time::Duration>,
+}
+
+impl FlightSqlStreamControls {
+    fn new(limits: FlightSqlServeLimits) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(
+                limits.max_concurrent_requests_per_connection,
+            )),
+            request_timeout: limits.request_timeout,
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.request_timeout.map(|timeout| Instant::now() + timeout)
+    }
+
+    async fn acquire(
+        &self,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<OwnedSemaphorePermit, Status> {
+        let acquire = Arc::clone(&self.semaphore).acquire_owned();
+        let permit = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, acquire)
+                .await
+                .map_err(|_| stream_deadline_exceeded())?,
+            None => acquire.await,
+        };
+        permit.map_err(|_| Status::unavailable("Flight SQL stream limiter is closed"))
+    }
+}
+
+fn stream_deadline_exceeded() -> Status {
+    Status::deadline_exceeded("Flight SQL response stream exceeded its deadline")
+}
+
+/// Owns a stream's concurrency permit. The deadline task only retains a weak
+/// reference, so dropping the response stream releases the permit immediately.
+struct FlightSqlStreamLifetime {
+    permit: Mutex<Option<OwnedSemaphorePermit>>,
+    expired: std::sync::atomic::AtomicBool,
+    waker: AtomicWaker,
+}
+
+impl FlightSqlStreamLifetime {
+    fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            permit: Mutex::new(Some(permit)),
+            expired: std::sync::atomic::AtomicBool::new(false),
+            waker: AtomicWaker::new(),
+        }
+    }
+
+    fn release(&self) {
+        self.permit
+            .lock()
+            .expect("Flight SQL stream permit mutex poisoned")
+            .take();
+    }
+
+    fn expire(&self) {
+        self.expired
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.release();
+        self.waker.wake();
+    }
+
+    fn is_expired(&self) -> bool {
+        self.expired.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// Keeps the concurrency permit for the complete lazy response lifetime and
+/// independently expires it at the request deadline, even if downstream stops
+/// polling because a client has stalled.
+struct LimitedFlightDataStream {
+    inner: Option<FlightDataStream>,
+    lifetime: Arc<FlightSqlStreamLifetime>,
+    deadline: Option<Instant>,
+    deadline_task: Option<tokio::task::JoinHandle<()>>,
+    terminated: bool,
+}
+
+impl LimitedFlightDataStream {
+    fn new(
+        inner: FlightDataStream,
+        permit: OwnedSemaphorePermit,
+        deadline: Option<Instant>,
+    ) -> Self {
+        let lifetime = Arc::new(FlightSqlStreamLifetime::new(permit));
+        let deadline_task = deadline.map(|deadline| {
+            let lifetime = Arc::downgrade(&lifetime);
+            tokio::spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                expire_stream(lifetime);
+            })
+        });
+        Self {
+            inner: Some(inner),
+            lifetime,
+            deadline,
+            deadline_task,
+            terminated: false,
+        }
+    }
+
+    fn finish(&mut self) {
+        self.inner.take();
+        self.lifetime.release();
+        if let Some(task) = self.deadline_task.take() {
+            task.abort();
+        }
+        self.terminated = true;
+    }
+}
+
+fn expire_stream(lifetime: Weak<FlightSqlStreamLifetime>) {
+    if let Some(lifetime) = lifetime.upgrade() {
+        lifetime.expire();
+    }
+}
+
+impl Stream for LimitedFlightDataStream {
+    type Item = std::result::Result<arrow_flight::FlightData, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.terminated {
+            return Poll::Ready(None);
+        }
+
+        self.lifetime.waker.register(cx.waker());
+        let deadline_elapsed = self
+            .deadline
+            .is_some_and(|deadline| deadline <= Instant::now());
+        if deadline_elapsed {
+            self.lifetime.expire();
+        }
+        if self.lifetime.is_expired() {
+            self.finish();
+            return Poll::Ready(Some(Err(stream_deadline_exceeded())));
+        }
+
+        let poll = self
+            .inner
+            .as_mut()
+            .expect("active Flight SQL stream must have an inner stream")
+            .as_mut()
+            .poll_next(cx);
+        if self.lifetime.is_expired() {
+            self.finish();
+            return Poll::Ready(Some(Err(stream_deadline_exceeded())));
+        }
+        if matches!(poll, Poll::Ready(None)) {
+            self.finish();
+        }
+        poll
+    }
+}
+
+impl Drop for LimitedFlightDataStream {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+async fn execute_projection_query_bounded(
+    model: Arc<dyn ProjectionReadModel>,
+    query: ProjectionQuery,
+    permit: OwnedSemaphorePermit,
+    deadline: Option<Instant>,
+) -> std::result::Result<(RecordBatch, OwnedSemaphorePermit), Status> {
+    // ProjectionReadModel is intentionally synchronous. Keep its storage I/O
+    // off the async executor and move the permit into the blocking task so a
+    // timed-out read still consumes concurrency until the read actually ends.
+    let read = tokio::task::spawn_blocking(move || {
+        let result = execute_projection_query(model.as_ref(), &query);
+        (result, permit)
+    });
+    let joined = match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, read)
+            .await
+            .map_err(|_| stream_deadline_exceeded())?,
+        None => read.await,
+    }
+    .map_err(|error| Status::internal(format!("projection read task failed: {error}")))?;
+    let (batch, permit) = joined;
+    let batch = batch.map_err(|error| Status::internal(error.to_string()))?;
+    Ok((batch, permit))
+}
+
 #[tonic::async_trait]
 impl FlightSqlService for FlightSqlProjectionService {
     type FlightService = FlightSqlProjectionService;
@@ -605,19 +812,26 @@ impl FlightSqlService for FlightSqlProjectionService {
         ticket: TicketStatementQuery,
         request: Request<Ticket>,
     ) -> std::result::Result<Response<FlightDataStream>, Status> {
+        let controls = Arc::clone(&self.stream_controls);
+        let deadline = controls.deadline();
         self.authorize(request.metadata())?;
         let sql = String::from_utf8(ticket.statement_handle.to_vec())
             .map_err(|_| Status::invalid_argument("statement handle is not valid UTF-8"))?;
         let (query, schema) = plan_and_schema(&sql)?;
-        let batch = execute_projection_query(self.model.as_ref(), &query)
-            .map_err(|e| Status::internal(e.to_string()))?;
+        let permit = controls.acquire(deadline).await?;
+        let (batch, permit) =
+            execute_projection_query_bounded(Arc::clone(&self.model), query, permit, deadline)
+                .await?;
 
         let batches = vec![Ok(batch)];
         let stream = FlightDataEncoderBuilder::new()
             .with_schema(schema)
             .build(stream::iter(batches))
             .map_err(Status::from);
-        Ok(Response::new(Box::pin(stream) as FlightDataStream))
+        let stream = Box::pin(stream) as FlightDataStream;
+        Ok(Response::new(
+            Box::pin(LimitedFlightDataStream::new(stream, permit, deadline)) as FlightDataStream,
+        ))
     }
 
     async fn register_sql_info(&self, _id: i32, _result: &SqlInfo) {}
@@ -627,15 +841,16 @@ impl FlightSqlService for FlightSqlProjectionService {
 ///
 /// The defaults match the Arrow Flight scan server
 /// ([`crate::LocalArrowFlightServerConfig`]): 16 MiB messages each way and 64
-/// concurrent requests. The concurrency cap is applied per connection, the
-/// granularity tonic offers without a tower dependency; the row cap
-/// ([`MAX_LIMIT`]) bounds the work any single request can do.
+/// concurrent requests. The concurrency cap is applied both to handler futures
+/// per connection and to active `DoGet` response streams service-wide; the row
+/// cap ([`MAX_LIMIT`]) bounds the work any single request can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlightSqlServeLimits {
     pub max_decoding_message_size: usize,
     pub max_encoding_message_size: usize,
     pub max_concurrent_requests_per_connection: usize,
-    /// Per-request deadline. `None` leaves requests unbounded in time.
+    /// Total request and response-stream deadline. `None` leaves requests and
+    /// streams unbounded in time.
     pub request_timeout: Option<std::time::Duration>,
 }
 
@@ -730,6 +945,7 @@ where
     limits.validate()?;
     check_bind(&service, addr)?;
 
+    let service = service.with_serve_limits(limits);
     let flight = FlightServiceServer::new(service)
         .max_decoding_message_size(limits.max_decoding_message_size)
         .max_encoding_message_size(limits.max_encoding_message_size);
@@ -748,6 +964,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
 
     struct FakeModel {
         rows: Vec<ExecutionStateView>,
@@ -787,6 +1004,23 @@ mod tests {
 
     fn empty_model() -> Arc<dyn ProjectionReadModel> {
         Arc::new(FakeModel { rows: Vec::new() })
+    }
+
+    fn statement(sql: &str) -> TicketStatementQuery {
+        TicketStatementQuery {
+            statement_handle: sql.as_bytes().to_vec().into(),
+        }
+    }
+
+    fn stream_limits(
+        max_concurrent_streams: usize,
+        request_timeout: Option<std::time::Duration>,
+    ) -> FlightSqlServeLimits {
+        FlightSqlServeLimits {
+            max_concurrent_requests_per_connection: max_concurrent_streams,
+            request_timeout,
+            ..FlightSqlServeLimits::default()
+        }
     }
 
     #[test]
@@ -844,6 +1078,121 @@ mod tests {
         ] {
             assert!(matches!(bad.validate(), Err(EhdbError::InvalidState(_))));
         }
+    }
+
+    #[tokio::test]
+    async fn do_get_holds_concurrency_permit_until_response_stream_ends_or_drops() {
+        let service = FlightSqlProjectionService::new_local_reference(empty_model())
+            .with_serve_limits(stream_limits(1, None));
+        let semaphore = Arc::clone(&service.stream_controls.semaphore);
+        let first = service
+            .do_get_statement(
+                statement("SELECT * FROM executions"),
+                Request::new(Ticket::default()),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(semaphore.available_permits(), 0);
+
+        let second = service.do_get_statement(
+            statement("SELECT * FROM executions"),
+            Request::new(Ticket::default()),
+        );
+        tokio::pin!(second);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), second.as_mut())
+                .await
+                .is_err(),
+            "a second DoGet must wait while the first response stream is alive"
+        );
+
+        drop(first);
+        let second_response =
+            tokio::time::timeout(std::time::Duration::from_secs(1), second.as_mut())
+                .await
+                .expect("second DoGet should acquire the released permit")
+                .expect("second DoGet should succeed");
+        let mut second_stream = second_response.into_inner();
+        while let Some(item) = second_stream.next().await {
+            item.expect("second response stream should encode successfully");
+        }
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn stalled_response_stream_expires_and_releases_its_permit() {
+        let timeout = std::time::Duration::from_millis(40);
+        let service = FlightSqlProjectionService::new_local_reference(empty_model())
+            .with_serve_limits(stream_limits(1, Some(timeout)));
+        let semaphore = Arc::clone(&service.stream_controls.semaphore);
+        let mut response_stream = service
+            .do_get_statement(
+                statement("SELECT * FROM executions"),
+                Request::new(Ticket::default()),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(semaphore.available_permits(), 0);
+
+        // Do not poll the stream until after its total deadline. The separate
+        // deadline task must release the permit even for a stalled consumer.
+        tokio::time::sleep(timeout + std::time::Duration::from_millis(40)).await;
+        assert_eq!(semaphore.available_permits(), 1);
+        let error = response_stream
+            .next()
+            .await
+            .expect("timed-out stream should report an error")
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+        assert!(response_stream.next().await.is_none());
+    }
+
+    struct SlowModel {
+        delay: std::time::Duration,
+    }
+
+    impl ProjectionReadModel for SlowModel {
+        fn list_executions(&self, _limit: usize) -> Result<Vec<ExecutionStateView>> {
+            std::thread::sleep(self.delay);
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn synchronous_projection_read_is_offloaded_and_bounded_by_deadline() {
+        let read_delay = std::time::Duration::from_millis(400);
+        let request_timeout = std::time::Duration::from_millis(30);
+        let model: Arc<dyn ProjectionReadModel> = Arc::new(SlowModel { delay: read_delay });
+        let service = FlightSqlProjectionService::new_local_reference(model)
+            .with_serve_limits(stream_limits(1, Some(request_timeout)));
+        let semaphore = Arc::clone(&service.stream_controls.semaphore);
+        let started = Instant::now();
+
+        let error = match service
+            .do_get_statement(
+                statement("SELECT * FROM executions"),
+                Request::new(Ticket::default()),
+            )
+            .await
+        {
+            Ok(_) => panic!("slow projection read should exceed its deadline"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+        assert!(
+            started.elapsed() < read_delay,
+            "the synchronous model read blocked the async executor"
+        );
+        assert_eq!(
+            semaphore.available_permits(),
+            0,
+            "timed-out blocking work must retain its concurrency permit"
+        );
+
+        tokio::time::sleep(read_delay + std::time::Duration::from_millis(100)).await;
+        assert_eq!(semaphore.available_permits(), 1);
     }
 
     #[test]
