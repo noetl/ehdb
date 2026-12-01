@@ -301,10 +301,11 @@ impl FlightScanGrantPolicy {
                     ));
                 };
 
-                let table_id = match TableId::new(format!(
-                    "{}_{}_{}",
-                    request.tenant, request.namespace, request.table_name
-                )) {
+                let table_id = match TableId::for_table(
+                    &request.tenant,
+                    &request.namespace,
+                    &request.table_name,
+                ) {
                     Ok(table_id) => table_id,
                     Err(_) => {
                         return Some(Status::internal(

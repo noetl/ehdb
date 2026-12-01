@@ -140,10 +140,7 @@ impl InMemoryCatalog {
         }
 
         let table = CatalogTable {
-            id: TableId::new(format!(
-                "{}_{}_{}",
-                request.tenant, request.namespace, request.name
-            ))?,
+            id: TableId::for_table(&request.tenant, &request.namespace, &request.name)?,
             tenant: request.tenant,
             namespace: request.namespace,
             name: request.name,

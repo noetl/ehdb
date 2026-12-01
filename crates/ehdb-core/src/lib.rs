@@ -79,6 +79,21 @@ identifier_type!(TenantId);
 identifier_type!(NamespaceName);
 identifier_type!(TableName);
 identifier_type!(TableId);
+impl TableId {
+    /// Derive the catalog table id for `tenant`/`namespace`/`name`.
+    ///
+    /// This is the single source of the `{tenant}_{namespace}_{name}`
+    /// encoding. The resulting string is persisted in journals and object
+    /// paths, so it must not change without a format migration.
+    pub fn for_table(
+        tenant: &TenantId,
+        namespace: &NamespaceName,
+        name: &TableName,
+    ) -> Result<Self> {
+        Self::new(format!("{tenant}_{namespace}_{name}"))
+    }
+}
+
 identifier_type!(SnapshotId);
 identifier_type!(TransactionId);
 identifier_type!(PrincipalId);
@@ -283,6 +298,18 @@ mod tests {
     fn validates_identifiers() {
         assert!(TenantId::new("tenant-a").is_ok());
         assert!(TenantId::new("tenant a").is_err());
+    }
+
+    #[test]
+    fn table_id_for_table_keeps_the_persisted_encoding() {
+        let table_id = TableId::for_table(
+            &TenantId::new("tenant-a").unwrap(),
+            &NamespaceName::new("system").unwrap(),
+            &TableName::new("executions").unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(table_id.as_str(), "tenant-a_system_executions");
     }
 
     #[test]

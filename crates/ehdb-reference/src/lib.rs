@@ -1851,10 +1851,11 @@ impl LocalArrowIpcTableStore {
         store: &S,
         request: WriteArrowIpcTable,
     ) -> Result<ArrowIpcTableSnapshot> {
-        let table_id = ehdb_core::TableId::new(format!(
-            "{}_{}_{}",
-            request.tenant, request.namespace, request.table_name
-        ))?;
+        let table_id = ehdb_core::TableId::for_table(
+            &request.tenant,
+            &request.namespace,
+            &request.table_name,
+        )?;
         let object_path = table_snapshot_object_path(
             &request.tenant,
             &request.namespace,
