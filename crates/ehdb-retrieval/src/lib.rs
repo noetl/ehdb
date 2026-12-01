@@ -1430,8 +1430,14 @@ mod tests {
             let ids: Vec<_> = hits.iter().map(|hit| hit.chunk.id.to_string()).collect();
             assert_eq!(ids, ["chunk-other", "chunk-good", "chunk-bad"]);
             assert!(hits.iter().all(|hit| !hit.combined_score.is_nan()));
-            assert_eq!(score_of(&hits, "chunk-good"), score_of(&baseline, "chunk-good"));
-            assert_eq!(score_of(&hits, "chunk-other"), score_of(&baseline, "chunk-other"));
+            assert_eq!(
+                score_of(&hits, "chunk-good"),
+                score_of(&baseline, "chunk-good")
+            );
+            assert_eq!(
+                score_of(&hits, "chunk-other"),
+                score_of(&baseline, "chunk-other")
+            );
             let repeat: Vec<_> = hybrid(&catalog)
                 .iter()
                 .map(|hit| hit.chunk.id.to_string())
