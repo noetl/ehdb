@@ -20,7 +20,10 @@ resolver = "2"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/ehdb"
-rust-version = "1.82"
+# The oldest toolchain the locked dependency graph builds with (noetl/ehdb#426):
+# foca 2.0.0 (ehdb-gossip) declares rust-version 1.88; the next-highest is
+# wasip2 at 1.87. Raise this whenever `cargo metadata` shows a dependency past it.
+rust-version = "1.88"
 
 [workspace.dependencies]
 arrow-array = "53"
@@ -31,6 +34,7 @@ arrow-schema = { version = "53", features = ["serde"] }
 base64 = "0.22"
 criterion = "0.5"
 prost = "0.13"
+rand = "0.10"
 sqlparser = "0.51"
 ehdb-catalog = { path = "crates/ehdb-catalog" }
 ehdb-core = { path = "crates/ehdb-core" }
@@ -43,6 +47,9 @@ ehdb-storage = { path = "crates/ehdb-storage" }
 ehdb-stream = { path = "crates/ehdb-stream" }
 ehdb-system = { path = "crates/ehdb-system" }
 ehdb-transaction = { path = "crates/ehdb-transaction" }
+ehdb-gossip = { path = "crates/ehdb-gossip" }
+# ehdb-gossip transport (noetl/ai-meta#332): SWIM failure detection only.
+foca = { version = "2", features = ["std", "serde"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
