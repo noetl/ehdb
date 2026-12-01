@@ -623,13 +623,86 @@ impl FlightSqlService for FlightSqlProjectionService {
     async fn register_sql_info(&self, _id: i32, _result: &SqlInfo) {}
 }
 
-/// Serve a [`FlightSqlProjectionService`] on `addr` until `shutdown` resolves.
+/// Transport limits for [`serve_with_limits`] (noetl/ehdb#426).
+///
+/// The defaults match the Arrow Flight scan server
+/// ([`crate::LocalArrowFlightServerConfig`]): 16 MiB messages each way and 64
+/// concurrent requests. The concurrency cap is applied per connection, the
+/// granularity tonic offers without a tower dependency; the row cap
+/// ([`MAX_LIMIT`]) bounds the work any single request can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlightSqlServeLimits {
+    pub max_decoding_message_size: usize,
+    pub max_encoding_message_size: usize,
+    pub max_concurrent_requests_per_connection: usize,
+    /// Per-request deadline. `None` leaves requests unbounded in time.
+    pub request_timeout: Option<std::time::Duration>,
+}
+
+impl Default for FlightSqlServeLimits {
+    fn default() -> Self {
+        Self {
+            max_decoding_message_size: crate::DEFAULT_FLIGHT_MAX_MESSAGE_SIZE,
+            max_encoding_message_size: crate::DEFAULT_FLIGHT_MAX_MESSAGE_SIZE,
+            max_concurrent_requests_per_connection: crate::DEFAULT_FLIGHT_MAX_CONCURRENT_REQUESTS,
+            request_timeout: Some(std::time::Duration::from_secs(60)),
+        }
+    }
+}
+
+impl FlightSqlServeLimits {
+    pub fn validate(&self) -> Result<()> {
+        if self.max_decoding_message_size == 0 {
+            return Err(EhdbError::InvalidState(
+                "Flight SQL max decoding message size must be greater than zero".to_string(),
+            ));
+        }
+        if self.max_encoding_message_size == 0 {
+            return Err(EhdbError::InvalidState(
+                "Flight SQL max encoding message size must be greater than zero".to_string(),
+            ));
+        }
+        if self.max_concurrent_requests_per_connection == 0 {
+            return Err(EhdbError::InvalidState(
+                "Flight SQL max concurrent requests must be greater than zero".to_string(),
+            ));
+        }
+        if self.request_timeout == Some(std::time::Duration::ZERO) {
+            return Err(EhdbError::InvalidState(
+                "Flight SQL request timeout must be greater than zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Refuse to expose an unauthenticated service off loopback (noetl/ehdb#426).
+///
+/// Mirrors [`crate::LocalArrowFlightServerConfig::validate`]: a service built
+/// with [`FlightSqlProjectionService::new_local_reference`] accepts every
+/// caller, so it may only listen where only this host can reach it.
+pub fn check_bind(service: &FlightSqlProjectionService, addr: SocketAddr) -> Result<()> {
+    if !service.require_auth && !addr.ip().is_loopback() {
+        return Err(EhdbError::InvalidState(format!(
+            "unauthenticated Flight SQL service must bind to loopback, not {addr}"
+        )));
+    }
+    Ok(())
+}
+
+/// Serve a [`FlightSqlProjectionService`] on `addr` until `shutdown` resolves,
+/// with the default [`FlightSqlServeLimits`].
 ///
 /// The service is wrapped in the standard `FlightServiceServer` (a
 /// [`FlightSqlService`] is a `FlightService` via arrow-flight's blanket impl),
 /// so any Flight SQL client (`pyarrow.flight`, ADBC, the Flight SQL JDBC
 /// driver) can connect. Keeping the gRPC serving here means the deploying role
 /// (the worker endpoint) needs no direct tonic / arrow-flight dependency.
+///
+/// ⚠ Since noetl/ehdb#426 this refuses (before binding) an unauthenticated
+/// service on a non-loopback address, and applies message-size, concurrency and
+/// timeout limits that were previously tonic's defaults (4 MiB decode, no
+/// concurrency cap, no deadline).
 pub async fn serve<F>(
     service: FlightSqlProjectionService,
     addr: SocketAddr,
@@ -638,11 +711,35 @@ pub async fn serve<F>(
 where
     F: Future<Output = ()> + Send,
 {
+    serve_with_limits(service, addr, FlightSqlServeLimits::default(), shutdown).await
+}
+
+/// [`serve`] with explicit [`FlightSqlServeLimits`].
+pub async fn serve_with_limits<F>(
+    service: FlightSqlProjectionService,
+    addr: SocketAddr,
+    limits: FlightSqlServeLimits,
+    shutdown: F,
+) -> Result<()>
+where
+    F: Future<Output = ()> + Send,
+{
     use arrow_flight::flight_service_server::FlightServiceServer;
     use tonic::transport::Server;
 
-    Server::builder()
-        .add_service(FlightServiceServer::new(service))
+    limits.validate()?;
+    check_bind(&service, addr)?;
+
+    let flight = FlightServiceServer::new(service)
+        .max_decoding_message_size(limits.max_decoding_message_size)
+        .max_encoding_message_size(limits.max_encoding_message_size);
+    let mut builder = Server::builder()
+        .concurrency_limit_per_connection(limits.max_concurrent_requests_per_connection);
+    if let Some(timeout) = limits.request_timeout {
+        builder = builder.timeout(timeout);
+    }
+    builder
+        .add_service(flight)
         .serve_with_shutdown(addr, shutdown)
         .await
         .map_err(|err| EhdbError::Storage(format!("serve Flight SQL projection service: {err}")))
@@ -677,6 +774,75 @@ mod tests {
             } else {
                 None
             },
+        }
+    }
+
+    struct DenyAll;
+
+    impl ReadTokenVerifier for DenyAll {
+        fn verify(&self, _presented_token: &str) -> bool {
+            false
+        }
+    }
+
+    fn empty_model() -> Arc<dyn ProjectionReadModel> {
+        Arc::new(FakeModel { rows: Vec::new() })
+    }
+
+    #[test]
+    fn unauthenticated_service_must_bind_loopback() {
+        let open = FlightSqlProjectionService::new_local_reference(empty_model());
+        assert!(check_bind(&open, "127.0.0.1:0".parse().unwrap()).is_ok());
+        assert!(check_bind(&open, "[::1]:0".parse().unwrap()).is_ok());
+        assert!(matches!(
+            check_bind(&open, "0.0.0.0:0".parse().unwrap()),
+            Err(EhdbError::InvalidState(_))
+        ));
+        assert!(matches!(
+            check_bind(&open, "10.0.0.5:9000".parse().unwrap()),
+            Err(EhdbError::InvalidState(_))
+        ));
+
+        let authed = FlightSqlProjectionService::new(empty_model(), Arc::new(DenyAll));
+        assert!(check_bind(&authed, "0.0.0.0:0".parse().unwrap()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn serve_refuses_an_open_service_off_loopback_before_binding() {
+        let open = FlightSqlProjectionService::new_local_reference(empty_model());
+        let err = serve(open, "0.0.0.0:0".parse().unwrap(), async {})
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EhdbError::InvalidState(_)), "{err:?}");
+    }
+
+    #[test]
+    fn serve_limits_validate() {
+        let defaults = FlightSqlServeLimits::default();
+        defaults.validate().unwrap();
+        assert_eq!(
+            defaults.max_decoding_message_size,
+            crate::DEFAULT_FLIGHT_MAX_MESSAGE_SIZE
+        );
+        for bad in [
+            FlightSqlServeLimits {
+                max_decoding_message_size: 0,
+                ..defaults
+            },
+            FlightSqlServeLimits {
+                max_encoding_message_size: 0,
+                ..defaults
+            },
+            FlightSqlServeLimits {
+                max_concurrent_requests_per_connection: 0,
+                ..defaults
+            },
+            FlightSqlServeLimits {
+                request_timeout: Some(std::time::Duration::ZERO),
+                ..defaults
+            },
+        ] {
+            assert!(matches!(bad.validate(), Err(EhdbError::InvalidState(_))));
         }
     }
 
