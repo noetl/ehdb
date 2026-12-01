@@ -2873,6 +2873,82 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    /// noetl/ehdb#426: a transaction in one tenant cannot attach a chunk to, or
+    /// embed against, another tenant's document or chunk. The refused commit
+    /// leaves both the log and the replayed state untouched.
+    #[test]
+    fn retrieval_append_refuses_cross_tenant_chunk_and_embedding() {
+        let path = temp_log_path("retrieval-cross-tenant-append");
+        let namespace = NamespaceName::new("knowledge").unwrap();
+        let tenant_a = TenantId::new("tenant-a").unwrap();
+        let tenant_b = TenantId::new("tenant-b").unwrap();
+        let document = DocumentId::new("tenant-a-document").unwrap();
+        let model = EmbeddingModelId::new("embedding-model").unwrap();
+        let chunk_a = ChunkId::new("tenant-a-chunk").unwrap();
+        let mut runtime = LocalReferenceRuntime::open(&path).unwrap();
+
+        runtime
+            .append(CommitTransaction {
+                transaction_id: TransactionId::new("txn-tenant-a").unwrap(),
+                tenant: tenant_a,
+                namespace: namespace.clone(),
+                mutations: vec![
+                    Mutation::Retrieval(RetrievalMutation::RegisterDocument {
+                        document_id: document.clone(),
+                        source_uri: "artifact://tenant-a/source.md".to_string(),
+                        content_type: "text/markdown".to_string(),
+                    }),
+                    Mutation::Retrieval(RetrievalMutation::RegisterChunk {
+                        document_id: document.clone(),
+                        chunk_id: chunk_a.clone(),
+                        ordinal: 0,
+                        text: "alpha tenant context".to_string(),
+                        checksum: "checksum-a".to_string(),
+                    }),
+                ],
+            })
+            .unwrap();
+
+        let chunk_error = runtime
+            .append(CommitTransaction {
+                transaction_id: TransactionId::new("txn-tenant-b-chunk").unwrap(),
+                tenant: tenant_b.clone(),
+                namespace: namespace.clone(),
+                mutations: vec![Mutation::Retrieval(RetrievalMutation::RegisterChunk {
+                    document_id: document,
+                    chunk_id: ChunkId::new("tenant-b-chunk").unwrap(),
+                    ordinal: 0,
+                    text: "beta injected context".to_string(),
+                    checksum: "checksum-b".to_string(),
+                })],
+            })
+            .unwrap_err();
+        assert!(matches!(chunk_error, EhdbError::NotFound(_)));
+
+        let embedding_error = runtime
+            .append(CommitTransaction {
+                transaction_id: TransactionId::new("txn-tenant-b-embedding").unwrap(),
+                tenant: tenant_b,
+                namespace: namespace.clone(),
+                mutations: vec![Mutation::Retrieval(RetrievalMutation::RegisterEmbedding {
+                    chunk_id: chunk_a,
+                    model_id: model,
+                    dimensions: 2,
+                    vector: vec![1.0, 0.0],
+                })],
+            })
+            .unwrap_err();
+        assert!(matches!(embedding_error, EhdbError::NotFound(_)));
+        drop(runtime);
+
+        let reopened = LocalReferenceRuntime::open(&path).unwrap();
+        assert_eq!(reopened.replay().len(), 1);
+        assert_eq!(reopened.state().retrieval.chunk_count(), 1);
+        assert_eq!(reopened.state().retrieval.embedding_count(), 0);
+
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn local_reference_summary_reports_replayed_domain_counts() {
         let path = temp_log_path("runtime-summary");
