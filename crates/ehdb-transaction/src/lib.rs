@@ -513,6 +513,9 @@ impl LocalJsonlTransactionLog {
 
     pub fn append(&mut self, request: CommitTransaction) -> Result<TransactionRecord> {
         let record = self.inner.build_record(request)?;
+        // `insert_record` also checks this, but the durable path must reject an
+        // exhausted sequence before the journal is changed.
+        record.sequence.try_next()?;
         self.append_record_to_disk(&record)?;
         self.inner.insert_record(record.clone())?;
         Ok(record)
@@ -565,6 +568,13 @@ impl LocalJsonlTransactionLog {
                 record.sequence = previous.sequence.try_next()?;
             }
             records.push(record);
+        }
+
+        // Sequence exhaustion is an input error, not a write failure. Check
+        // every record, especially the batch tail whose successor is otherwise
+        // never computed while stamping the batch, before touching the file.
+        for record in &records {
+            record.sequence.try_next()?;
         }
 
         // Disk first, then the index — the same order the single-record path
@@ -1347,6 +1357,43 @@ mod tests {
     }
 
     #[test]
+    fn local_jsonl_append_rejects_exhaustion_without_changing_the_journal() {
+        let path = temp_log_path("sequence-exhaustion");
+        let (tenant, namespace) = ids();
+        let mut log = LocalJsonlTransactionLog::open(&path).unwrap();
+        let persisted = log
+            .append(stream_transaction(
+                "txn-persisted",
+                tenant.clone(),
+                namespace.clone(),
+                "execution-events",
+                1,
+            ))
+            .unwrap();
+        let journal_before = fs::read(&path).unwrap();
+        log.inner.next_sequence = Some(TransactionSequence(u64::MAX));
+
+        let error = log
+            .append(stream_transaction(
+                "txn-exhausted",
+                tenant,
+                namespace,
+                "execution-events",
+                2,
+            ))
+            .unwrap_err();
+
+        assert!(matches!(error, EhdbError::InvalidState(_)));
+        assert_eq!(fs::read(&path).unwrap(), journal_before);
+        drop(log);
+
+        let reopened = LocalJsonlTransactionLog::open(&path).unwrap();
+        assert_eq!(reopened.replay(None), vec![persisted]);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn local_jsonl_log_rejects_duplicate_transaction_after_reopen() {
         let path = temp_log_path("duplicate");
         let (tenant, namespace) = ids();
@@ -1629,6 +1676,28 @@ mod append_batch_tests {
             "a refused batch must leave the file untouched"
         );
         assert_eq!(log.replay(None).len(), 0, "index must hold nothing either");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn exhausted_batch_tail_is_rejected_without_changing_the_journal() {
+        let p = tmp("sequence-exhaustion");
+        let mut log = LocalJsonlTransactionLog::open(&p).unwrap();
+        let persisted = log.append(req("persisted")).unwrap();
+        let journal_before = std::fs::read(&p).unwrap();
+        log.inner.next_sequence = Some(TransactionSequence(u64::MAX - 1));
+
+        let error = log
+            .append_batch(vec![req("penultimate"), req("exhausted-tail")])
+            .unwrap_err();
+
+        assert!(matches!(error, EhdbError::InvalidState(_)));
+        assert_eq!(std::fs::read(&p).unwrap(), journal_before);
+        drop(log);
+
+        let reopened = LocalJsonlTransactionLog::open(&p).unwrap();
+        assert_eq!(reopened.replay(None), vec![persisted]);
+
         let _ = std::fs::remove_file(&p);
     }
 }

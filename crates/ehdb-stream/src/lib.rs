@@ -695,6 +695,9 @@ impl LocalJsonlStreamLog {
             transaction_id,
         };
         validate_stream_record(&record)?;
+        // `insert_record` also checks this, but the durable path must reject an
+        // exhausted sequence before the journal is changed.
+        record.sequence.try_next()?;
         let entry = StreamJournalEntry::Publish {
             tenant: tenant.clone(),
             namespace: namespace.clone(),
@@ -1454,6 +1457,48 @@ mod tests {
             )
             .unwrap();
         assert_eq!(third.sequence.value(), 3);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn local_jsonl_publish_rejects_exhaustion_without_changing_the_journal() {
+        let path = temp_log_path("sequence-exhaustion");
+        let (tenant, namespace, stream) = ids();
+        let mut log = LocalJsonlStreamLog::open(&path).unwrap();
+        log.create_stream(StreamConfig {
+            tenant: tenant.clone(),
+            namespace: namespace.clone(),
+            name: stream.clone(),
+            retention: RetentionPolicy::KeepAll,
+        })
+        .unwrap();
+        let journal_before = fs::read(&path).unwrap();
+        log.inner
+            .stream_mut(&tenant, &namespace, &stream)
+            .unwrap()
+            .next_sequence = StreamSequence::new(u64::MAX).unwrap();
+
+        let error = log
+            .publish(
+                &tenant,
+                &namespace,
+                &stream,
+                Subject::new("noetl.event").unwrap(),
+                b"event".to_vec(),
+                TransactionId::new("txn-exhausted").unwrap(),
+            )
+            .unwrap_err();
+
+        assert!(matches!(error, EhdbError::InvalidState(_)));
+        assert_eq!(fs::read(&path).unwrap(), journal_before);
+        drop(log);
+
+        let reopened = LocalJsonlStreamLog::open(&path).unwrap();
+        assert!(reopened
+            .replay(&tenant, &namespace, &stream, None)
+            .unwrap()
+            .is_empty());
 
         fs::remove_file(path).unwrap();
     }
