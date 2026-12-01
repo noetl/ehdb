@@ -57,7 +57,7 @@ fn bench_catalog_snapshot_commits(c: &mut Criterion) {
 fn object_ref(index: usize) -> ObjectRef {
     ObjectRef {
         path: ObjectPath::new(format!(
-            "tenant-a/system/tables/executions/snapshots/snapshot-{index:04}/part-000.arrow"
+            "tenant-a/system/tables/tenant-a_system_executions/snapshots/snapshot-{index:04}/part-000.arrow"
         ))
         .unwrap(),
         len: 4096,

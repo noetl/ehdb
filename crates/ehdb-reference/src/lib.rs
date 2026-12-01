@@ -9,7 +9,9 @@ use std::{
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_ipc::{reader::FileReader, writer::FileWriter};
 use arrow_schema::{Field, Schema};
-use ehdb_catalog::{CommitSnapshot, CreateTable, GrantScan, InMemoryCatalog};
+use ehdb_catalog::{
+    CommitSnapshot, CreateTable, DropTable, GrantScan, InMemoryCatalog, RevokeScan,
+};
 use ehdb_core::{
     ChunkId, ColumnSchema, ConsumerName, DataType, DocumentId, NamespaceName, SnapshotId,
     StreamName, TableName, TableSchema, TenantId, TransactionId,
@@ -2010,8 +2012,20 @@ impl LocalArrowSnapshotScanner {
 
 impl ReferenceDatabase {
     pub fn apply_record(&mut self, record: &TransactionRecord) -> Result<()> {
+        self.apply_record_inner(record, false)
+    }
+
+    fn apply_replayed_record(&mut self, record: &TransactionRecord) -> Result<()> {
+        self.apply_record_inner(record, true)
+    }
+
+    fn apply_record_inner(
+        &mut self,
+        record: &TransactionRecord,
+        allow_legacy_snapshot_paths: bool,
+    ) -> Result<()> {
         for mutation in &record.mutations {
-            self.apply_mutation(record, mutation)?;
+            self.apply_mutation(record, mutation, allow_legacy_snapshot_paths)?;
         }
         Ok(())
     }
@@ -2021,17 +2035,26 @@ impl ReferenceDatabase {
         records: impl IntoIterator<Item = &'a TransactionRecord>,
     ) -> Result<()> {
         for record in records {
-            self.apply_record(record)?;
+            self.apply_replayed_record(record)?;
         }
         Ok(())
     }
 
-    fn apply_mutation(&mut self, record: &TransactionRecord, mutation: &Mutation) -> Result<()> {
+    fn apply_mutation(
+        &mut self,
+        record: &TransactionRecord,
+        mutation: &Mutation,
+        allow_legacy_snapshot_paths: bool,
+    ) -> Result<()> {
         match mutation {
-            Mutation::Catalog(mutation) => self.apply_catalog(record, mutation),
+            Mutation::Catalog(mutation) => {
+                self.apply_catalog(record, mutation, allow_legacy_snapshot_paths)
+            }
             Mutation::Stream(mutation) => self.apply_stream(record, mutation),
             Mutation::Retrieval(mutation) => self.apply_retrieval(record, mutation),
-            Mutation::System(mutation) => self.apply_system(record, mutation),
+            Mutation::System(mutation) => {
+                self.apply_system(record, mutation, allow_legacy_snapshot_paths)
+            }
             Mutation::Storage(mutation) => self.apply_storage(mutation),
         }
     }
@@ -2040,6 +2063,7 @@ impl ReferenceDatabase {
         &mut self,
         record: &TransactionRecord,
         mutation: &CatalogMutation,
+        allow_legacy_snapshot_paths: bool,
     ) -> Result<()> {
         match mutation {
             CatalogMutation::CreateTable {
@@ -2067,9 +2091,8 @@ impl ReferenceDatabase {
                 snapshot_id,
                 parent_snapshot,
                 files,
-            } => self
-                .catalog
-                .commit_snapshot(CommitSnapshot {
+            } => {
+                let request = CommitSnapshot {
                     tenant: record.tenant.clone(),
                     namespace: record.namespace.clone(),
                     table_id: table_id.clone(),
@@ -2077,8 +2100,14 @@ impl ReferenceDatabase {
                     parent_snapshot: parent_snapshot.clone(),
                     files: files.clone(),
                     transaction_id: record.transaction_id.clone(),
-                })
-                .map(|_| ()),
+                };
+                if allow_legacy_snapshot_paths {
+                    self.catalog.commit_replayed_snapshot(request)
+                } else {
+                    self.catalog.commit_snapshot(request)
+                }
+                .map(|_| ())
+            }
             CatalogMutation::GrantScan {
                 table_id,
                 principal,
@@ -2090,6 +2119,26 @@ impl ReferenceDatabase {
                     table_id: table_id.clone(),
                     principal: principal.clone(),
                     transaction_id: record.transaction_id.clone(),
+                })
+                .map(|_| ()),
+            CatalogMutation::DropTable { table_id } => self
+                .catalog
+                .drop_table(DropTable {
+                    tenant: record.tenant.clone(),
+                    namespace: record.namespace.clone(),
+                    table_id: table_id.clone(),
+                })
+                .map(|_| ()),
+            CatalogMutation::RevokeScan {
+                table_id,
+                principal,
+            } => self
+                .catalog
+                .revoke_scan(RevokeScan {
+                    tenant: record.tenant.clone(),
+                    namespace: record.namespace.clone(),
+                    table_id: table_id.clone(),
+                    principal: principal.clone(),
                 })
                 .map(|_| ()),
         }
@@ -2213,6 +2262,7 @@ impl ReferenceDatabase {
         &mut self,
         record: &TransactionRecord,
         mutation: &SystemMutation,
+        allow_legacy_object_paths: bool,
     ) -> Result<()> {
         match mutation {
             SystemMutation::PublishLibrary {
@@ -2224,9 +2274,8 @@ impl ReferenceDatabase {
                 object_path,
                 byte_len,
                 capabilities,
-            } => self
-                .system
-                .publish(PublishSystemLibrary {
+            } => {
+                let request = PublishSystemLibrary {
                     path: path.clone(),
                     revision: *revision,
                     digest: digest.clone(),
@@ -2236,8 +2285,14 @@ impl ReferenceDatabase {
                     byte_len: *byte_len,
                     capabilities: capabilities.clone(),
                     transaction_id: record.transaction_id.clone(),
-                })
-                .map(|_| ()),
+                };
+                if allow_legacy_object_paths {
+                    self.system.publish_replayed(request)
+                } else {
+                    self.system.publish(request)
+                }
+                .map(|_| ())
+            }
             SystemMutation::BindLibrary {
                 path,
                 environment,
@@ -2659,6 +2714,31 @@ mod tests {
         }
     }
 
+    fn revoke_scan_commit(transaction_id: &str, principal: &str) -> CommitTransaction {
+        let (tenant, namespace) = ids();
+        CommitTransaction {
+            transaction_id: TransactionId::new(transaction_id).unwrap(),
+            tenant,
+            namespace,
+            mutations: vec![Mutation::Catalog(CatalogMutation::RevokeScan {
+                table_id: TableId::new("tenant-a_system_executions").unwrap(),
+                principal: PrincipalId::new(principal).unwrap(),
+            })],
+        }
+    }
+
+    fn drop_table_commit(transaction_id: &str) -> CommitTransaction {
+        let (tenant, namespace) = ids();
+        CommitTransaction {
+            transaction_id: TransactionId::new(transaction_id).unwrap(),
+            tenant,
+            namespace,
+            mutations: vec![Mutation::Catalog(CatalogMutation::DropTable {
+                table_id: TableId::new("tenant-a_system_executions").unwrap(),
+            })],
+        }
+    }
+
     fn object_ref(path: &str) -> ObjectRef {
         ObjectRef {
             path: ObjectPath::new(path).unwrap(),
@@ -2703,6 +2783,68 @@ mod tests {
             .can_scan(&tenant, &namespace, &table_id, &principal));
         assert_eq!(reopened.replay().len(), 3);
 
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn local_runtime_replays_scan_revocation_and_table_drop() {
+        let path = temp_log_path("runtime-catalog-removals");
+        let mut runtime = LocalReferenceRuntime::open(&path).unwrap();
+        runtime.append(create_table_commit("txn-0001")).unwrap();
+        runtime.append(commit_snapshot_commit("txn-0002")).unwrap();
+        runtime
+            .append(grant_scan_commit("txn-0003", "worker-system"))
+            .unwrap();
+        runtime
+            .append(revoke_scan_commit("txn-0004", "worker-system"))
+            .unwrap();
+        assert_eq!(runtime.state().catalog.scan_grant_count(), 0);
+        runtime.append(drop_table_commit("txn-0005")).unwrap();
+        assert_eq!(runtime.state().catalog.table_count(), 0);
+        assert_eq!(runtime.state().catalog.snapshot_count(), 0);
+        drop(runtime);
+
+        let reopened = LocalReferenceRuntime::open(&path).unwrap();
+        assert_eq!(reopened.state().catalog.table_count(), 0);
+        assert_eq!(reopened.state().catalog.snapshot_count(), 0);
+        assert_eq!(reopened.state().catalog.scan_grant_count(), 0);
+        assert_eq!(reopened.replay().len(), 5);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn local_runtime_replays_legacy_snapshot_paths() {
+        let path = temp_log_path("runtime-legacy-snapshot-path");
+        let mut log = InMemoryTransactionLog::default();
+        log.append(create_table_commit("txn-0001")).unwrap();
+        let (tenant, namespace) = ids();
+        log.append(CommitTransaction {
+            transaction_id: TransactionId::new("txn-0002").unwrap(),
+            tenant,
+            namespace,
+            mutations: vec![Mutation::Catalog(CatalogMutation::CommitSnapshot {
+                table_id: TableId::new("tenant-a_system_executions").unwrap(),
+                snapshot_id: SnapshotId::new("snapshot-0001").unwrap(),
+                parent_snapshot: None,
+                files: vec![object_ref(
+                    "tenant-b/system/tables/other/snapshots/snapshot-0001/part-000.arrow",
+                )],
+            })],
+        })
+        .unwrap();
+        let journal = log
+            .replay(None)
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        fs::write(&path, format!("{journal}\n")).unwrap();
+
+        let reopened = LocalReferenceRuntime::open(&path).unwrap();
+
+        assert_eq!(reopened.state().catalog.snapshot_count(), 1);
         fs::remove_file(path).unwrap();
     }
 

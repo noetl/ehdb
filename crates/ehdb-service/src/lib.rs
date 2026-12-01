@@ -13,7 +13,7 @@ use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::Schema;
 use ehdb_core::{
     ChunkId, ColumnSchema, ConsumerName, DataType, DocumentId, EhdbError, EmbeddingModelId,
-    NamespaceName, PrincipalId, Result, StreamName, TableName, TenantId, TransactionId,
+    NamespaceName, PrincipalId, Result, StreamName, TableId, TableName, TenantId, TransactionId,
 };
 use ehdb_reference::{
     ArrowEqualityPredicate, LocalArrowSnapshotScanner, LocalReferenceRuntime, ScanArrowSnapshot,
@@ -301,25 +301,35 @@ impl FlightScanGrantPolicy {
                     ));
                 };
 
-                let table = match runtime.state().catalog.get_table(
+                let table_id = match TableId::new(format!(
+                    "{}_{}_{}",
+                    request.tenant, request.namespace, request.table_name
+                )) {
+                    Ok(table_id) => table_id,
+                    Err(_) => {
+                        return Some(Status::internal(
+                            "EHDB Flight table identity could not be resolved",
+                        ))
+                    }
+                };
+                if !runtime.state().catalog.can_scan(
+                    &request.tenant,
+                    &request.namespace,
+                    &table_id,
+                    &principal,
+                ) {
+                    return Some(Status::permission_denied(
+                        "EHDB Flight principal is not granted scan access",
+                    ));
+                }
+
+                match runtime.state().catalog.get_table(
                     &request.tenant,
                     &request.namespace,
                     &request.table_name,
                 ) {
-                    Ok(table) => table,
-                    Err(error) => return Some(error_to_status(error)),
-                };
-                if runtime.state().catalog.can_scan(
-                    &request.tenant,
-                    &request.namespace,
-                    &table.id,
-                    &principal,
-                ) {
-                    None
-                } else {
-                    Some(Status::permission_denied(
-                        "EHDB Flight principal is not granted scan access",
-                    ))
+                    Ok(_) => None,
+                    Err(error) => Some(error_to_status(error)),
                 }
             }
         }
@@ -8509,6 +8519,15 @@ mod tests {
             .authorize_catalog_grant(&wrong, &runtime, &request)
             .unwrap();
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+
+        let missing_table = ScanLatestTableRequest {
+            table_name: TableName::new("missing-table").unwrap(),
+            ..request
+        };
+        let hidden = policy
+            .authorize_catalog_grant(&metadata, &runtime, &missing_table)
+            .unwrap();
+        assert_eq!(hidden.code(), tonic::Code::PermissionDenied);
 
         drop(store);
         fs::remove_file(log_path).unwrap();

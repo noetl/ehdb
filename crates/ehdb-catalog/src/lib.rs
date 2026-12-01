@@ -78,6 +78,14 @@ pub struct CreateTable {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct DropTable {
+    pub tenant: TenantId,
+    pub namespace: NamespaceName,
+    pub table_id: TableId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommitSnapshot {
     pub tenant: TenantId,
     pub namespace: NamespaceName,
@@ -96,6 +104,15 @@ pub struct GrantScan {
     pub table_id: TableId,
     pub principal: PrincipalId,
     pub transaction_id: TransactionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeScan {
+    pub tenant: TenantId,
+    pub namespace: NamespaceName,
+    pub table_id: TableId,
+    pub principal: PrincipalId,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -146,6 +163,23 @@ impl InMemoryCatalog {
     }
 
     pub fn commit_snapshot(&mut self, request: CommitSnapshot) -> Result<CatalogSnapshot> {
+        self.commit_snapshot_inner(request, true)
+    }
+
+    /// Restore a snapshot from an existing journal without applying
+    /// validations introduced after that journal was written.
+    ///
+    /// New commits must use [`Self::commit_snapshot`].
+    #[doc(hidden)]
+    pub fn commit_replayed_snapshot(&mut self, request: CommitSnapshot) -> Result<CatalogSnapshot> {
+        self.commit_snapshot_inner(request, false)
+    }
+
+    fn commit_snapshot_inner(
+        &mut self,
+        request: CommitSnapshot,
+        enforce_file_prefix: bool,
+    ) -> Result<CatalogSnapshot> {
         if request.files.is_empty() {
             return Err(EhdbError::InvalidState(
                 "snapshot requires at least one object reference".to_string(),
@@ -162,6 +196,22 @@ impl InMemoryCatalog {
                 "{}.{}.{}",
                 table.tenant, table.namespace, table.id
             )));
+        }
+        if enforce_file_prefix {
+            let table_prefix = format!(
+                "{}/{}/tables/{}/",
+                request.tenant, request.namespace, request.table_id
+            );
+            if let Some(file) = request
+                .files
+                .iter()
+                .find(|file| !file.path.as_str().starts_with(&table_prefix))
+            {
+                return Err(EhdbError::InvalidState(format!(
+                    "snapshot file {} is outside table path {table_prefix}",
+                    file.path.as_str()
+                )));
+            }
         }
 
         let expected_parent = self.latest_snapshots.get(&table).cloned();
@@ -217,6 +267,31 @@ impl InMemoryCatalog {
 
     pub fn table_count(&self) -> usize {
         self.tables.len()
+    }
+
+    pub fn drop_table(&mut self, request: DropTable) -> Result<CatalogTable> {
+        let identity = TableIdentity {
+            tenant: request.tenant,
+            namespace: request.namespace,
+            id: request.table_id,
+        };
+        let table = self.tables_by_id.remove(&identity).ok_or_else(|| {
+            EhdbError::NotFound(format!(
+                "{}.{}.{}",
+                identity.tenant, identity.namespace, identity.id
+            ))
+        })?;
+        let key = TableKey {
+            tenant: table.tenant.clone(),
+            namespace: table.namespace.clone(),
+            name: table.name.clone(),
+        };
+
+        self.tables.remove(&key);
+        self.snapshots.retain(|key, _| key.table != identity);
+        self.latest_snapshots.remove(&identity);
+        self.scan_grants.retain(|key, _| key.table != identity);
+        Ok(table)
     }
 
     pub fn get_snapshot(
@@ -314,6 +389,31 @@ impl InMemoryCatalog {
         })
     }
 
+    pub fn revoke_scan(&mut self, request: RevokeScan) -> Result<CatalogScanGrant> {
+        let table = TableIdentity {
+            tenant: request.tenant,
+            namespace: request.namespace,
+            id: request.table_id,
+        };
+        if !self.tables_by_id.contains_key(&table) {
+            return Err(EhdbError::NotFound(format!(
+                "{}.{}.{}",
+                table.tenant, table.namespace, table.id
+            )));
+        }
+
+        let key = ScanGrantKey {
+            table,
+            principal: request.principal,
+        };
+        self.scan_grants.remove(&key).ok_or_else(|| {
+            EhdbError::NotFound(format!(
+                "{}.{}.{}#{}",
+                key.table.tenant, key.table.namespace, key.table.id, key.principal
+            ))
+        })
+    }
+
     pub fn scan_grant_count(&self) -> usize {
         self.scan_grants.len()
     }
@@ -352,13 +452,16 @@ mod tests {
     }
 
     fn commit_snapshot_request(table_id: TableId, snapshot_id: &str) -> CommitSnapshot {
+        let file = object_ref(&format!(
+            "tenant-a/system/tables/{table_id}/snapshots/{snapshot_id}/part-000.arrow"
+        ));
         CommitSnapshot {
             tenant: TenantId::new("tenant-a").unwrap(),
             namespace: NamespaceName::new("system").unwrap(),
             table_id,
             snapshot_id: SnapshotId::new(snapshot_id).unwrap(),
             parent_snapshot: None,
-            files: vec![object_ref("tenant-a/system/table/snapshot/part-000.arrow")],
+            files: vec![file],
             transaction_id: TransactionId::new(format!("txn-{snapshot_id}")).unwrap(),
         }
     }
@@ -370,6 +473,23 @@ mod tests {
             table_id,
             principal: PrincipalId::new(principal).unwrap(),
             transaction_id: TransactionId::new(format!("txn-grant-{principal}")).unwrap(),
+        }
+    }
+
+    fn drop_table_request(table_id: TableId) -> DropTable {
+        DropTable {
+            tenant: TenantId::new("tenant-a").unwrap(),
+            namespace: NamespaceName::new("system").unwrap(),
+            table_id,
+        }
+    }
+
+    fn revoke_scan_request(table_id: TableId, principal: &str) -> RevokeScan {
+        RevokeScan {
+            tenant: TenantId::new("tenant-a").unwrap(),
+            namespace: NamespaceName::new("system").unwrap(),
+            table_id,
+            principal: PrincipalId::new(principal).unwrap(),
         }
     }
 
@@ -420,6 +540,8 @@ mod tests {
         let create = create_table_request();
         let commit = commit_snapshot_request(table.id.clone(), "snapshot-0002");
         let grant_request = grant_scan_request(table.id.clone(), "worker-other");
+        let drop_request = drop_table_request(table.id.clone());
+        let revoke_request = revoke_scan_request(table.id.clone(), "worker-system");
 
         assert_unknown_rejected::<CatalogTable>(serde_json::to_value(&table).unwrap(), "");
         assert_unknown_rejected::<CatalogTable>(serde_json::to_value(&table).unwrap(), "/schema");
@@ -435,12 +557,14 @@ mod tests {
         assert_unknown_rejected::<CatalogScanGrant>(serde_json::to_value(&grant).unwrap(), "");
         assert_unknown_rejected::<CreateTable>(serde_json::to_value(&create).unwrap(), "");
         assert_unknown_rejected::<CreateTable>(serde_json::to_value(&create).unwrap(), "/schema");
+        assert_unknown_rejected::<DropTable>(serde_json::to_value(&drop_request).unwrap(), "");
         assert_unknown_rejected::<CommitSnapshot>(serde_json::to_value(&commit).unwrap(), "");
         assert_unknown_rejected::<CommitSnapshot>(
             serde_json::to_value(&commit).unwrap(),
             "/files/0/placement",
         );
         assert_unknown_rejected::<GrantScan>(serde_json::to_value(&grant_request).unwrap(), "");
+        assert_unknown_rejected::<RevokeScan>(serde_json::to_value(&revoke_request).unwrap(), "");
     }
 
     #[test]
@@ -498,6 +622,30 @@ mod tests {
                 .len,
             128
         );
+    }
+
+    #[test]
+    fn rejects_snapshot_files_outside_the_table_path() {
+        let mut catalog = InMemoryCatalog::default();
+        let table = catalog.create_table(create_table_request()).unwrap();
+        let mut request = commit_snapshot_request(table.id.clone(), "snapshot-0001");
+        request.files.push(object_ref(
+            "tenant-a/system/tables/another-table/snapshots/snapshot-0001/part-001.arrow",
+        ));
+
+        let error = catalog.commit_snapshot(request).unwrap_err();
+
+        assert!(matches!(error, EhdbError::InvalidState(_)));
+        assert_eq!(catalog.snapshot_count(), 0);
+
+        let table_path_only = CommitSnapshot {
+            files: vec![object_ref(&format!("tenant-a/system/tables/{}", table.id))],
+            ..commit_snapshot_request(table.id, "snapshot-0001")
+        };
+        assert!(matches!(
+            catalog.commit_snapshot(table_path_only).unwrap_err(),
+            EhdbError::InvalidState(_)
+        ));
     }
 
     #[test]
@@ -580,6 +728,57 @@ mod tests {
             &table.namespace,
             &table.id,
             &PrincipalId::new("worker-other").unwrap()
+        ));
+    }
+
+    #[test]
+    fn revokes_table_scan_access() {
+        let mut catalog = InMemoryCatalog::default();
+        let table = catalog.create_table(create_table_request()).unwrap();
+        let principal = PrincipalId::new("worker-system").unwrap();
+        catalog
+            .grant_scan(grant_scan_request(table.id.clone(), principal.as_str()))
+            .unwrap();
+
+        let revoked = catalog
+            .revoke_scan(revoke_scan_request(table.id.clone(), principal.as_str()))
+            .unwrap();
+
+        assert_eq!(revoked.principal, principal);
+        assert_eq!(catalog.scan_grant_count(), 0);
+        assert!(!catalog.can_scan(&table.tenant, &table.namespace, &table.id, &principal));
+        assert!(matches!(
+            catalog
+                .revoke_scan(revoke_scan_request(table.id, principal.as_str()))
+                .unwrap_err(),
+            EhdbError::NotFound(_)
+        ));
+    }
+
+    #[test]
+    fn drops_table_and_its_snapshots_and_grants() {
+        let mut catalog = InMemoryCatalog::default();
+        let table = catalog.create_table(create_table_request()).unwrap();
+        catalog
+            .commit_snapshot(commit_snapshot_request(table.id.clone(), "snapshot-0001"))
+            .unwrap();
+        catalog
+            .grant_scan(grant_scan_request(table.id.clone(), "worker-system"))
+            .unwrap();
+
+        let dropped = catalog
+            .drop_table(drop_table_request(table.id.clone()))
+            .unwrap();
+
+        assert_eq!(dropped, table);
+        assert_eq!(catalog.table_count(), 0);
+        assert_eq!(catalog.snapshot_count(), 0);
+        assert_eq!(catalog.scan_grant_count(), 0);
+        assert!(matches!(
+            catalog
+                .drop_table(drop_table_request(table.id))
+                .unwrap_err(),
+            EhdbError::NotFound(_)
         ));
     }
 
