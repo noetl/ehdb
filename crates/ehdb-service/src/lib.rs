@@ -81,23 +81,6 @@ impl std::fmt::Debug for FlightAuthPolicy {
     }
 }
 
-/// Compare a presented credential with the expected one without an early exit
-/// on the first differing byte (noetl/ehdb#426), so response timing does not
-/// reveal how long a matching prefix an attacker has guessed.
-///
-/// The length is not hidden: tokens are bounded to 512 bytes by
-/// [`FlightAuthPolicy::validate`], and a length mismatch is answered after the
-/// same full pass over the expected token as a content mismatch.
-fn constant_time_eq(presented: &[u8], expected: &[u8]) -> bool {
-    let mut diff: u8 = 0;
-    for (index, expected_byte) in expected.iter().enumerate() {
-        let presented_byte = presented.get(index).copied().unwrap_or(0);
-        diff |= presented_byte ^ expected_byte;
-    }
-    let lengths_differ = u8::from(presented.len() != expected.len());
-    std::hint::black_box(diff | lengths_differ) == 0
-}
-
 impl FlightAuthPolicy {
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -139,7 +122,10 @@ impl FlightAuthPolicy {
                         "EHDB Flight auth header is missing",
                     ));
                 };
-                if constant_time_eq(value.as_bytes(), token.as_bytes()) {
+                // This vetted comparison is constant-time for equal-length values, so
+                // response timing does not disclose a matching-prefix length. It may
+                // return early for unequal lengths, which are not secret-critical.
+                if constant_time_eq::constant_time_eq(value.as_bytes(), token.as_bytes()) {
                     None
                 } else {
                     Some(Status::unauthenticated(
@@ -8410,41 +8396,19 @@ mod tests {
             "local-secreT",
             "local-secre",
             "local-secret-",
-            "local-secret\u{7f}",
-            "",
+            "mocal-secret",
+            "local secret",
             "x",
         ] {
             let mut metadata = MetadataMap::new();
-            match presented.parse() {
-                Ok(value) => {
-                    metadata.insert("x-ehdb-auth", value);
-                }
-                Err(_) => continue,
-            }
+            let value = presented.parse().unwrap_or_else(|error| {
+                panic!("valid near-miss metadata value {presented:?} failed to parse: {error}")
+            });
+            metadata.insert("x-ehdb-auth", value);
             let status = policy
                 .authorize_metadata(&metadata)
                 .unwrap_or_else(|| panic!("{presented:?} must not authorize"));
             assert_eq!(status.code(), tonic::Code::Unauthenticated);
-        }
-    }
-
-    #[test]
-    fn constant_time_eq_matches_slice_equality() {
-        let cases: [(&[u8], &[u8]); 7] = [
-            (b"", b""),
-            (b"a", b""),
-            (b"", b"a"),
-            (b"secret", b"secret"),
-            (b"secret", b"secreT"),
-            (b"secret", b"secret\0"),
-            (b"secret\0", b"secret"),
-        ];
-        for (presented, expected) in cases {
-            assert_eq!(
-                constant_time_eq(presented, expected),
-                presented == expected,
-                "{presented:?} vs {expected:?}"
-            );
         }
     }
 

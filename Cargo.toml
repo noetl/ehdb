@@ -29,6 +29,7 @@ arrow-ipc = "53"
 arrow-schema = { version = "53", features = ["serde"] }
 # Bloom bits in the manifest as base64 (noetl/ehdb#426); already in the graph.
 base64 = "0.22"
+constant_time_eq = "0.6.2"
 criterion = "0.5"
 prost = "0.13"
 sqlparser = "0.51"
