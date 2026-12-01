@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 /// A NoETL instance as its peers see it.
 ///
 /// ⚠ `incarnation` is what makes rejoin work. When foca learns this instance was
-/// declared Down, it calls [`Identity::renew`]; returning a bumped incarnation
+/// declared Down, it calls `ShardIdentity::renew`; returning a bumped incarnation
 /// lets the instance re-announce itself as demonstrably newer than the corpse
 /// its peers are holding. Without it, a node wrongly evicted stays evicted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

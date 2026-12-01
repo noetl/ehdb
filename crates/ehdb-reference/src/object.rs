@@ -48,7 +48,7 @@
 //!   whose full hex encoding (2 chars/byte) overflowed the 256-char [`Subject`]
 //!   cap and rejected every real put.  A 64-char digest keeps the subject at a
 //!   constant 74 chars for a key of any length.  The full logical key stays in the
-//!   record payload ([`ObjectEnvelope::key`]), so `get`/`list`/`locate` resolve the
+//!   record payload (`ObjectEnvelope::key`), so `get`/`list`/`locate` resolve the
 //!   real key without ever reversing the subject; the subject is purely the
 //!   routing/addressing token.  The logical key never touches the physical object
 //!   path either — only its content digest does.

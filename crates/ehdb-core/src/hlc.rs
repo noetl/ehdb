@@ -58,7 +58,7 @@ const LOGICAL_MASK: u64 = (1 << LOGICAL_BITS) - 1;
 pub struct Hlc(u64);
 
 impl Hlc {
-    /// Build from parts. `logical` is masked to [`LOGICAL_BITS`]; callers that
+    /// Build from parts. `logical` is masked to `LOGICAL_BITS`; callers that
     /// care about overflow should use [`HlcClock`], which never silently wraps.
     pub const fn from_parts(physical_millis: u64, logical: u64) -> Self {
         Self((physical_millis << LOGICAL_BITS) | (logical & LOGICAL_MASK))

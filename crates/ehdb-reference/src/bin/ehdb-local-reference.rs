@@ -322,7 +322,7 @@ fn run_eventlog_suite(args: &[String]) -> Result<(String, i32), String> {
 /// drive append + global scan + per-execution read + durable tail + ack +
 /// fresh-driver replay through the EHDB engine and emit the served-by-EHDB
 /// proof (with dual-run parity against a 1-based incumbent sequence).  Exit 0
-/// only when [`EventLogPrimaryServeReport::served_by_ehdb`] holds.
+/// only when `EventLogPrimaryServeReport::served_by_ehdb` holds.
 fn run_eventlog_primary_serve(args: &[String]) -> Result<(String, i32), String> {
     let mut flags = parse_flags(args)?;
     let driver = eventlog_driver(&mut flags)?;
@@ -367,7 +367,7 @@ fn run_eventlog_primary_serve(args: &[String]) -> Result<(String, i32), String> 
 /// per-execution scope, payload fidelity, and durable-cursor survival —
 /// replay-is-truth from the durable segments the runbook §C durability gate
 /// requires beyond `local_reference`.  `--root` is the store directory (not a
-/// single JSONL file).  Exit 0 only when [`DurableRecoveryReport::recovered`]
+/// single JSONL file).  Exit 0 only when `DurableRecoveryReport::recovered`
 /// holds.
 fn run_durable_eventlog_recovery(args: &[String]) -> Result<(String, i32), String> {
     let mut flags = parse_flags(args)?;
@@ -438,7 +438,7 @@ fn affinity_routed_log(
 /// `--root`, partition a deterministic execution set, and prove owner-writes /
 /// non-owner-refused / single-writer-invariant / non-owner-cold-load-read /
 /// crash-recovery-under-ownership.  Exit 0 only when
-/// [`AffinitySingleWriterReport::holds`] holds.
+/// `AffinitySingleWriterReport::holds` holds.
 fn run_durable_eventlog_affinity(args: &[String]) -> Result<(String, i32), String> {
     let mut flags = parse_flags(args)?;
     let root = take_required(&mut flags, "root")?;
@@ -550,7 +550,7 @@ fn run_durable_eventlog_affinity_read(args: &[String]) -> Result<(String, i32), 
 /// owner-publishes-to-shared / non-owner-cold-loads-from-shared /
 /// crash-recovery-from-shared (a new owner with an empty local disk hydrates the
 /// shard) / shared-store-miss-reads-empty / parity.  Exit 0 only when
-/// [`SharedTierReport::holds`] holds.
+/// `SharedTierReport::holds` holds.
 fn run_durable_eventlog_shared(args: &[String]) -> Result<(String, i32), String> {
     let mut flags = parse_flags(args)?;
     let root = take_required(&mut flags, "root")?;
@@ -584,7 +584,7 @@ fn run_durable_eventlog_shared(args: &[String]) -> Result<(String, i32), String>
 /// reclaim consumed sealed segments (keeping `--min-retained-segments`), and
 /// prove growth was bounded while the retained log stayed gapless-from-base +
 /// zero-loss and a restart recovers. Exit 0 only when
-/// [`SegmentGcDriveReport::holds`] holds.
+/// `SegmentGcDriveReport::holds` holds.
 fn run_durable_eventlog_gc(args: &[String]) -> Result<(String, i32), String> {
     let mut flags = parse_flags(args)?;
     let root = take_required(&mut flags, "root")?;
@@ -640,7 +640,7 @@ fn run_durable_eventlog_gc(args: &[String]) -> Result<(String, i32), String> {
 /// and proves a non-owner cold-load AND a fresh new-owner hydrate both see
 /// exactly the owner's retained set (no re-pull of reclaimed segments, no
 /// un-reclaim on transfer, shared disk bounded). Exit 0 only when
-/// [`SharedTierGcReport::holds`] holds.
+/// `SharedTierGcReport::holds` holds.
 fn run_durable_eventlog_shared_gc(args: &[String]) -> Result<(String, i32), String> {
     let mut flags = parse_flags(args)?;
     let root = take_required(&mut flags, "root")?;
@@ -920,7 +920,7 @@ fn run_projection_suite(args: &[String]) -> Result<(String, i32), String> {
 /// re-apply + fresh-engine replay through the EHDB engine and emit the
 /// served-by-EHDB proof (with dual-run parity against a matching incumbent
 /// materializer snapshot).  Exit 0 only when
-/// [`ProjectionPrimaryServeReport::served_by_ehdb`] holds.
+/// `ProjectionPrimaryServeReport::served_by_ehdb` holds.
 fn run_projection_primary_serve(args: &[String]) -> Result<(String, i32), String> {
     let mut flags = parse_flags(args)?;
     let engine = projection_engine(&mut flags)?;
@@ -1008,7 +1008,7 @@ fn run_projection_primary_serve(args: &[String]) -> Result<(String, i32), String
 /// lease + fresh-driver replay through the EHDB engine and emit the
 /// served-by-EHDB proof (with per-read dual-run parity against a NATS-KV mirror
 /// applied in lockstep).  Exit 0 only when
-/// [`KvPrimaryServeReport::served_by_ehdb`] holds.
+/// `KvPrimaryServeReport::served_by_ehdb` holds.
 fn run_kv_primary_serve(args: &[String]) -> Result<(String, i32), String> {
     let mut flags = parse_flags(args)?;
     let log = take_required(&mut flags, "log")?;
@@ -1071,7 +1071,7 @@ fn run_kv_primary_serve(args: &[String]) -> Result<(String, i32), String> {
 /// in-cluster locate + tombstone delete + fresh-driver replay through the EHDB
 /// object engine and emit the served-by-EHDB proof (with per-read dual-run
 /// digest-parity against an external-store mirror applied in lockstep).  Exit 0
-/// only when [`ObjectPrimaryServeReport::served_by_ehdb`] holds.
+/// only when `ObjectPrimaryServeReport::served_by_ehdb` holds.
 fn run_object_primary_serve(args: &[String]) -> Result<(String, i32), String> {
     let mut flags = parse_flags(args)?;
     let log = take_required(&mut flags, "log")?;
@@ -1138,7 +1138,7 @@ fn run_object_primary_serve(args: &[String]) -> Result<(String, i32), String> {
 /// fresh-driver replay through the EHDB vector engine and emit the served-by-EHDB
 /// proof (with per-query dual-run parity — id set + rank order + score
 /// monotonicity — against a Qdrant mirror ranked in lockstep).  Exit 0 only when
-/// [`VectorPrimaryServeReport::served_by_ehdb`] holds.
+/// `VectorPrimaryServeReport::served_by_ehdb` holds.
 fn run_vector_primary_serve(args: &[String]) -> Result<(String, i32), String> {
     let mut flags = parse_flags(args)?;
     let log = take_required(&mut flags, "log")?;

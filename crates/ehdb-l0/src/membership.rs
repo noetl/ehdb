@@ -20,7 +20,7 @@
 //! ## Liveness is wall-clock-free, and that is load-bearing
 //!
 //! D8 decides liveness by a **monotone per-worker heartbeat counter**, not a
-//! timestamp ([`RuntimeStore::list_live_since`]). A node is live if its latest
+//! timestamp ([`crate::runtime::RuntimeStore::list_live_since`]). A node is live if its latest
 //! op is not a deregister and its heartbeat is at or above a watermark the
 //! caller advances. No clock comparison, so no skew, and an eviction decision
 //! is reproducible from the log alone.

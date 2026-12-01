@@ -41,14 +41,14 @@ pub enum FlushPolicy {
     /// on seal). Faster, larger crash window; derived/metrics tiers only.
     Buffered { fsync_every: u32 },
     /// Posture A, **group-committed** — an append never `fsync`s on its own; the
-    /// caller calls [`PartWriter::sync`] to close the durability window over a
+    /// caller calls `PartWriter::sync` to close the durability window over a
     /// whole batch. The crash window is *not* widened: the caller is required to
     /// `sync` before it acknowledges any record in the batch, so a record is
     /// still durable before its writer confirms it. What changes is the *cost* —
     /// N records that arrive together share one `sync_data()` instead of paying
     /// N (noetl/ai-meta#205).
     ///
-    /// Only for a writer that owns its commit points. [`crate::FeedWriter`] does
+    /// Only for a writer that owns its commit points. `FeedWriter` (in `ehdb-feed`) does
     /// (it drives `sync` on every append path); a bare `L0Engine` caller does
     /// not — use [`Self::EveryAppend`] there.
     CallerDriven,
@@ -145,7 +145,7 @@ impl<D: Dataset> PartWriter<D> {
 
     /// [`Self::open`], where `sealed_max` is the highest key any sealed part of
     /// this partition holds — the engine passes its manifest's. An active part
-    /// that starts at or below it is never resumed (see [`choose_live_active`]).
+    /// that starts at or below it is never resumed (see `choose_live_active`).
     #[allow(clippy::too_many_arguments)]
     pub fn open_above(
         dataset: impl Into<String>,
@@ -482,7 +482,7 @@ impl<D: Dataset> PartWriter<D> {
     }
 
     /// Switch this writer's flush posture (see [`crate::L0Engine::set_flush_policy`]).
-    /// Any fsync debt already accrued carries over to the next [`sync`](Self::sync)
+    /// Any fsync debt already accrued carries over to the next `sync`
     /// or [`seal`](Self::seal), so no append is left unflushed by the switch.
     pub fn set_flush_policy(&mut self, policy: FlushPolicy) {
         self.flush = policy;

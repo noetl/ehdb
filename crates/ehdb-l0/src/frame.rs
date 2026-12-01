@@ -5,7 +5,7 @@
 //! `serde_json` of the record. Reusing this exact format (rather than inventing
 //! a new one) means an L0 part **is** a #254 segment: the same torn-tail
 //! recovery, the same CRC bit-rot detection, and the same on-disk bytes a #254
-//! cold-load already knows how to read. The [`tests`] carry a
+//! cold-load already knows how to read. The `tests` carry a
 //! byte-for-byte-identical assertion against the #254 header layout + a shared
 //! CRC known-answer vector so the two can never silently diverge.
 //!
@@ -26,7 +26,7 @@ pub const MAX_FRAME_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// CRC-32 (IEEE, reflected, `0xEDB88320`) — byte-identical to the #254
 /// `crc32` (same init/xor-out, same polynomial). A shared known-answer vector in
-/// [`tests`] pins it to #254's `crc32_matches_known_vector`.
+/// `tests` pins it to #254's `crc32_matches_known_vector`.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &byte in data {

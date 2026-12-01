@@ -2,7 +2,7 @@
 //!
 //! ## The problem this exists to solve
 //!
-//! [`DurableChainStore`](crate::chain_store_durable::DurableChainStore) had
+//! [`DurableChainStore`] had
 //! **zero callers** outside its own module and tests, across `ehdb`, `server`
 //! and `worker`. An empty store is therefore indistinguishable from an
 //! execution that has no events — and a reader that cannot tell them apart will
