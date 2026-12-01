@@ -19,7 +19,7 @@
 //! — so a reader that only needs, say, the `execution_id`/`global_sequence`
 //! columns (a "which executions / which sequences are in this part" scan)
 //! **ranged-reads only those columns and never touches the payload column's
-//! bytes**. That is the load-bearing L0.4 property, proven in [`tests`] and in
+//! bytes**. That is the load-bearing L0.4 property, proven in `tests` and in
 //! the crate's `columnar` integration test.
 //!
 //! This is a **codec** (bytes ⇆ records + single-column projection), additive to

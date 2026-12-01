@@ -52,7 +52,7 @@ pub trait DurableSubstrate: Send + Sync {
     /// parts are content-stable, so a duplicate upload is a no-op, not an error).
     /// Where this substrate's bytes physically live (noetl/ehdb#332).
     ///
-    /// ⚠ Defaults to [`FailureDomain::Undeclared`] so existing implementations
+    /// ⚠ Defaults to [`crate::failure_domain::FailureDomain::Undeclared`] so existing implementations
     /// keep compiling — but an undeclared substrate can never be *shown* to be
     /// independent of another, and [`crate::failure_domain::validate_replica_domains`]
     /// refuses a replica set built from them. Silence is not treated as
@@ -503,7 +503,7 @@ impl DurableSubstrate for Arc<dyn DurableSubstrate> {
     ///
     /// This impl silently omitted `failure_domain`, so it fell through to the
     /// trait default and every `Arc<dyn DurableSubstrate>` reported
-    /// [`FailureDomain::Undeclared`] — whatever the inner substrate declared.
+    /// [`crate::failure_domain::FailureDomain::Undeclared`] — whatever the inner substrate declared.
     /// The engine holds its replicas as exactly that type, so the failure-domain
     /// mechanism was inert twice over: nothing called it, and the value it would
     /// have returned was wrong.
@@ -745,7 +745,7 @@ mod tests {
 /// against both.
 ///
 /// ⚠⚠ **Not a durability answer.** It is process memory: it dies with the
-/// process and is [`FailureDomain::Ephemeral`], which
+/// process and is [`crate::failure_domain::FailureDomain::Ephemeral`], which
 /// [`crate::failure_domain::survives_node_loss`] correctly refuses to count. A
 /// real independent failure domain needs an off-node store — see
 /// `docs/spec/second-substrate.md`.

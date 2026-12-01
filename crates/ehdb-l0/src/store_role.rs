@@ -37,7 +37,7 @@
 //!
 //! ⚠ Trait methods return **owned** values because a remote backend has no
 //! borrow to hand back. In-process callers that want the borrow keep using the
-//! concrete [`ChainStore`](crate::chain::ChainStore) directly; the trait is the
+//! concrete [`ChainStore`] directly; the trait is the
 //! *configuration* seam.
 
 use crate::chain::{ChainError, ChainEvent, ChainStore, ExecSeq};
@@ -109,7 +109,7 @@ impl StorageRole {
 pub enum Backend {
     /// **The default for every role.** Nothing changes unless configured.
     Ehdb,
-    /// Sketched, not built — see [`crate::chain_jetstream`].
+    /// Sketched, not built — see `chain_jetstream`.
     JetStream,
     /// Named for completeness; rejected in the RFC (over-buys consistency).
     CockroachKv,
@@ -338,7 +338,7 @@ pub fn resolved_selection() -> Vec<(StorageRole, Backend)> {
 ///
 /// This is the 4-id model as an interface. A backend is usable for
 /// [`StorageRole::EventLog`] only if it passes
-/// [`conformance::run`](crate::store_role::conformance::run).
+/// [`conformance::run`].
 ///
 /// Coarse-grained on purpose — see the module note on where the seam is.
 pub trait EventStore: Send {

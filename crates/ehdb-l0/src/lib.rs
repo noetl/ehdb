@@ -69,11 +69,11 @@
 //! ## Durability-window posture (RFC §2.3 / §6.1 decision)
 //!
 //! D1 is the source-of-truth event log, so L0 defaults to **posture A —
-//! fsync-per-append to the local part** ([`engine::FlushPolicy::EveryAppend`]):
+//! fsync-per-append to the local part** ([`part::FlushPolicy::EveryAppend`]):
 //! the local part is durable before the append returns; the substrate replication
 //! adds N-way durability asynchronously. This reuses #254's fsync-per-append
 //! strength. Posture B (VM-style buffered flush, larger crash window —
-//! [`engine::FlushPolicy::Buffered`]) is offered for derived/metrics tiers only,
+//! [`part::FlushPolicy::Buffered`]) is offered for derived/metrics tiers only,
 //! never for the event log.
 //!
 //! ## Replication is noetl-native — N-way copy, no consensus (RFC §2.7)

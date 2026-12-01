@@ -155,7 +155,7 @@ pub struct L0Config {
     pub require_distinct_domains: bool,
     /// How much loss the replica set must survive (M4).
     ///
-    /// [`SurvivalGoal::Zone`] — the default — is exactly today's behaviour:
+    /// [`crate::failure_domain::SurvivalGoal::Zone`] — the default — is exactly today's behaviour:
     /// `check_region_survival` returns no violations for it, so the region
     /// check below is a strict no-op unless an operator asks for `Region`.
     pub survival_goal: crate::failure_domain::SurvivalGoal,
@@ -324,10 +324,10 @@ pub struct ReplicaTarget {
     /// ⭐ **Undeclared by default, and that is the safe direction.** A replica
     /// that declares nothing is never *assumed* to be in a distinct region —
     /// `check_region_survival` refuses an undeclared replica under
-    /// [`SurvivalGoal::Region`] rather than counting it as spread. Same posture
+    /// [`crate::failure_domain::SurvivalGoal::Region`] rather than counting it as spread. Same posture
     /// as `FailureDomain::Undeclared`: silence is not independence.
     ///
-    /// Consulted only by the [`SurvivalGoal::Region`] check, which is a strict
+    /// Consulted only by the [`crate::failure_domain::SurvivalGoal::Region`] check, which is a strict
     /// no-op under the default `Zone` goal — so a caller that never sets this
     /// gets byte-identical behaviour.
     pub locality: crate::placement::Locality,
@@ -1165,7 +1165,7 @@ impl<D: Dataset> L0Engine<D> {
     /// single writer out of order, so every ingested record stays claimable
     /// (noetl/ai-meta#203). The re-key is dataset-defined
     /// ([`Dataset::assign_sort_key`]); datasets that keep the intrinsic key get
-    /// the default no-op re-key, making this identical to [`append_record`] for
+    /// the default no-op re-key, making this identical to [`Self::append_record`] for
     /// them. Returns the assigned sort key.
     ///
     /// Because the single writer serializes appends and the assigned key strictly
@@ -1218,7 +1218,7 @@ impl<D: Dataset> L0Engine<D> {
     }
 
     /// Switch the flush posture for this engine, propagating it to the already-open
-    /// active part writers. Used by [`crate::FeedWriter`] to take ownership of its
+    /// active part writers. Used by `FeedWriter` (in `ehdb-feed`) to take ownership of its
     /// own commit points (group commit); durability is unchanged because the
     /// writer syncs before it returns.
     pub fn set_flush_policy(&mut self, policy: FlushPolicy) {
@@ -1376,7 +1376,7 @@ impl<D: Dataset> L0Engine<D> {
     /// with [`Self::flush_and_wait_uploads`] to wait for them to land.
     ///
     /// ⚠⚠ **Why this has to exist.** Uploads are enqueued at exactly one site —
-    /// [`Self::register_and_upload`], on seal — so attaching a new replica to an
+    /// `Self::register_and_upload`, on seal — so attaching a new replica to an
     /// *existing* store replicates nothing that already exists. Every part
     /// sealed before the attach keeps its old replica count **forever**, and the
     /// only thing that ever said so was `parts_under_replicated` sitting at a
@@ -1386,7 +1386,7 @@ impl<D: Dataset> L0Engine<D> {
     /// actual history were still single-copy (noetl/ehdb#400).
     ///
     /// Safe to call repeatedly. The substrate write is `put_if_absent`, and
-    /// [`replicate_bytes`] records a location for an already-present object
+    /// `replicate_bytes` records a location for an already-present object
     /// (`Ok(false)`) as well as a freshly-written one — so a re-drive re-states
     /// the copies that exist instead of dropping them from the manifest.
     ///
@@ -1537,7 +1537,7 @@ impl<D: Dataset> L0Engine<D> {
     /// the seal interval — `seal_max_age` bounds that window but cannot close
     /// it. This copies records still held in an active writer to the replica
     /// set as their own **write-once** objects, so a cold load can replay them
-    /// ([`Self::recover_tail_from_replicas`]).
+    /// (`Self::recover_tail_from_replicas`).
     ///
     /// ⚠ Why per-batch objects and not a re-upload of the active part: the part
     /// grows, so re-uploading it every tick is O(size) per tick and therefore
@@ -2253,7 +2253,7 @@ impl<D: Dataset> L0Engine<D> {
     }
 
     /// **L1 shard-scoped change-feed read** — every record in `shard` with sort
-    /// key `> after_seq`, in sort-key order. Unlike [`read_index_after`], this is
+    /// key `> after_seq`, in sort-key order. Unlike [`Self::read_index_after`], this is
     /// **not** index-filtered: it returns the shard's whole tail past the cursor,
     /// the read behind the `Watch(shard, cursor)` primitive ([`crate::feed`]).
     ///
