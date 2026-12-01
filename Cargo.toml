@@ -20,10 +20,7 @@ resolver = "2"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/noetl/ehdb"
-# The oldest toolchain the locked dependency graph builds with (noetl/ehdb#426):
-# foca 2.0.0 (ehdb-gossip) declares rust-version 1.88; the next-highest is
-# wasip2 at 1.87. Raise this whenever `cargo metadata` shows a dependency past it.
-rust-version = "1.88"
+rust-version = "1.82"
 
 [workspace.dependencies]
 arrow-array = "53"

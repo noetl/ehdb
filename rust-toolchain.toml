@@ -11,7 +11,7 @@
 # which is not the same thing -- the lint's own `rust-clippy/rust-X.Y.Z` URL is the
 # authoritative signal.
 #
-# NOTE the workspace declares `rust-version = "1.88"`. That MSRV is a promise to
+# NOTE the workspace declares `rust-version = "1.82"`. That MSRV is a promise to
 # consumers and is NOT what this pin tests; the pin fixes the LINT floor, nothing
 # more. If the MSRV is ever raised past 1.99, drop the `#[allow(deprecated)]` in
 # fault.rs and use `try_update`.
