@@ -54,11 +54,48 @@ pub const DEFAULT_RETRIEVAL_CONTEXT_MAX_REQUEST_PAYLOAD_BYTES: usize = 1024 * 10
 pub const DEFAULT_RETRIEVAL_CONTEXT_MAX_RESULT_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_RETRIEVAL_CONTEXT_MAX_RECEIPT_PAYLOAD_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FlightAuthPolicy {
     DisabledForLocalReference,
     HeaderToken { header_name: String, token: String },
     ExternalRequired,
+}
+
+/// Hand-written so the shared secret never reaches a log line (noetl/ehdb#426).
+///
+/// `LocalArrowFlightServerConfig` derives `Debug` and embeds this policy, so a
+/// derived impl here would print the token wherever the server config is
+/// logged. The header name is not secret and stays visible; the token is
+/// replaced by a fixed marker that does not even reveal its length.
+impl std::fmt::Debug for FlightAuthPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DisabledForLocalReference => f.write_str("DisabledForLocalReference"),
+            Self::HeaderToken { header_name, .. } => f
+                .debug_struct("HeaderToken")
+                .field("header_name", header_name)
+                .field("token", &"<redacted>")
+                .finish(),
+            Self::ExternalRequired => f.write_str("ExternalRequired"),
+        }
+    }
+}
+
+/// Compare a presented credential with the expected one without an early exit
+/// on the first differing byte (noetl/ehdb#426), so response timing does not
+/// reveal how long a matching prefix an attacker has guessed.
+///
+/// The length is not hidden: tokens are bounded to 512 bytes by
+/// [`FlightAuthPolicy::validate`], and a length mismatch is answered after the
+/// same full pass over the expected token as a content mismatch.
+fn constant_time_eq(presented: &[u8], expected: &[u8]) -> bool {
+    let mut diff: u8 = 0;
+    for (index, expected_byte) in expected.iter().enumerate() {
+        let presented_byte = presented.get(index).copied().unwrap_or(0);
+        diff |= presented_byte ^ expected_byte;
+    }
+    let lengths_differ = u8::from(presented.len() != expected.len());
+    std::hint::black_box(diff | lengths_differ) == 0
 }
 
 impl FlightAuthPolicy {
@@ -102,7 +139,7 @@ impl FlightAuthPolicy {
                         "EHDB Flight auth header is missing",
                     ));
                 };
-                if value.to_str().ok() == Some(token.as_str()) {
+                if constant_time_eq(value.as_bytes(), token.as_bytes()) {
                     None
                 } else {
                     Some(Status::unauthenticated(
@@ -8361,6 +8398,75 @@ mod tests {
         .authorize_metadata(&MetadataMap::new())
         .unwrap();
         assert_eq!(missing.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[test]
+    fn flight_header_token_auth_policy_rejects_near_miss_tokens() {
+        let policy = FlightAuthPolicy::HeaderToken {
+            header_name: "x-ehdb-auth".to_string(),
+            token: "local-secret".to_string(),
+        };
+        for presented in [
+            "local-secreT",
+            "local-secre",
+            "local-secret-",
+            "local-secret\u{7f}",
+            "",
+            "x",
+        ] {
+            let mut metadata = MetadataMap::new();
+            match presented.parse() {
+                Ok(value) => {
+                    metadata.insert("x-ehdb-auth", value);
+                }
+                Err(_) => continue,
+            }
+            let status = policy
+                .authorize_metadata(&metadata)
+                .unwrap_or_else(|| panic!("{presented:?} must not authorize"));
+            assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        }
+    }
+
+    #[test]
+    fn constant_time_eq_matches_slice_equality() {
+        let cases: [(&[u8], &[u8]); 7] = [
+            (b"", b""),
+            (b"a", b""),
+            (b"", b"a"),
+            (b"secret", b"secret"),
+            (b"secret", b"secreT"),
+            (b"secret", b"secret\0"),
+            (b"secret\0", b"secret"),
+        ];
+        for (presented, expected) in cases {
+            assert_eq!(
+                constant_time_eq(presented, expected),
+                presented == expected,
+                "{presented:?} vs {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn flight_auth_debug_never_prints_the_token() {
+        let policy = FlightAuthPolicy::HeaderToken {
+            header_name: "x-ehdb-auth".to_string(),
+            token: "local-secret-do-not-log".to_string(),
+        };
+        let rendered = format!("{policy:?}");
+        assert!(rendered.contains("x-ehdb-auth"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(!rendered.contains("local-secret-do-not-log"), "{rendered}");
+
+        let config = LocalArrowFlightServerConfig {
+            auth_policy: policy,
+            ..LocalArrowFlightServerConfig::default()
+        };
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("local-secret-do-not-log"), "{rendered}");
+        let rendered = format!("{config:#?}");
+        assert!(!rendered.contains("local-secret-do-not-log"), "{rendered}");
     }
 
     #[test]
