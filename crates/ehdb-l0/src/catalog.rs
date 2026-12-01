@@ -333,7 +333,9 @@ impl Manifest {
     /// before a record it should have returned. Prod's embedded `d1_event_log`
     /// held three such parts on 2026-11-04 until retention dropped them, and
     /// nothing reported them. This is the read the operator, a gauge or a test
-    /// can use to see one. It is O(parts log parts) and does no part I/O.
+    /// can use to see one. It is O(n log n + k), where n is the number of parts
+    /// and k is the number of overlapping pairs (which may be quadratic), and
+    /// does no part I/O.
     ///
     /// Each overlap is reported once as `(earlier, later)` by `min_sequence`.
     /// When one part spans several others, each of those pairs is reported.
