@@ -372,6 +372,14 @@ impl InMemoryRetrievalCatalog {
     /// `vector_score` and `text_match_count` retain their raw values, while
     /// `combined_score` contains the weighted normalized score.
     ///
+    /// Cosine similarity is computed in `f64`, so finite embeddings never
+    /// yield NaN. A candidate whose similarity is not finite (its embedding
+    /// contains NaN or infinity, or is the zero vector) gets a `vector_score`
+    /// of `f32::NEG_INFINITY`, is excluded from the vector normalization
+    /// range, contributes `0.0` as its normalized vector score, and always
+    /// ranks after every candidate with a finite score. It is only returned
+    /// if it has text matches.
+    ///
     /// With `N` documents, `E` embeddings, `D` scoped document ids, vector
     /// width `V`, total scanned text length `T`, and `H` hits, the worst-case
     /// work is `O(N + E * (D + V) + T + H log H)`. It is intended for bounded,
@@ -402,7 +410,9 @@ impl InMemoryRetrievalCatalog {
                 }
                 let vector_score = cosine_similarity(&request.query, &embedding.vector, query_norm);
                 let text_match_count = count_text_matches(&chunk.text, &text_query);
-                let has_weighted_signal = (request.vector_weight > 0.0 && vector_score != 0.0)
+                let has_weighted_signal = (request.vector_weight > 0.0
+                    && vector_score != 0.0
+                    && vector_score.is_finite())
                     || (request.text_weight > 0.0 && text_match_count > 0);
                 if !has_weighted_signal {
                     return None;
@@ -421,8 +431,10 @@ impl InMemoryRetrievalCatalog {
 
         hits.sort_by(|left, right| {
             right
-                .combined_score
-                .total_cmp(&left.combined_score)
+                .vector_score
+                .is_finite()
+                .cmp(&left.vector_score.is_finite())
+                .then_with(|| right.combined_score.total_cmp(&left.combined_score))
                 .then_with(|| right.vector_score.total_cmp(&left.vector_score))
                 .then_with(|| right.text_match_count.cmp(&left.text_match_count))
                 .then_with(|| left.chunk.document_id.cmp(&right.chunk.document_id))
@@ -512,20 +524,28 @@ fn normalize_hybrid_scores(hits: &mut [HybridSearchHit], vector_weight: f32, tex
         return;
     };
 
-    let mut min_vector = first.vector_score;
-    let mut max_vector = first.vector_score;
+    // Non-finite vector scores are excluded from the range so they cannot
+    // poison the normalization of the other candidates.
+    let mut min_vector = f32::INFINITY;
+    let mut max_vector = f32::NEG_INFINITY;
     let mut min_text = first.text_match_count as f32;
     let mut max_text = first.text_match_count as f32;
-    for hit in &hits[1..] {
-        min_vector = min_vector.min(hit.vector_score);
-        max_vector = max_vector.max(hit.vector_score);
+    for hit in hits.iter() {
+        if hit.vector_score.is_finite() {
+            min_vector = min_vector.min(hit.vector_score);
+            max_vector = max_vector.max(hit.vector_score);
+        }
         let text_score = hit.text_match_count as f32;
         min_text = min_text.min(text_score);
         max_text = max_text.max(text_score);
     }
 
     for hit in hits {
-        let normalized_vector = min_max_normalize(hit.vector_score, min_vector, max_vector);
+        let normalized_vector = if hit.vector_score.is_finite() {
+            min_max_normalize(hit.vector_score, min_vector, max_vector)
+        } else {
+            0.0
+        };
         let normalized_text = min_max_normalize(hit.text_match_count as f32, min_text, max_text);
         hit.combined_score = vector_weight * normalized_vector + text_weight * normalized_text;
     }
@@ -558,21 +578,38 @@ fn validate_vector(label: &str, vector: &[f32]) -> Result<()> {
     Ok(())
 }
 
-fn vector_norm_squared(vector: &[f32]) -> f32 {
-    vector.iter().map(|value| value * value).sum()
+/// Squared norm accumulated in `f64`, which cannot overflow for finite `f32`
+/// components.
+fn vector_norm_squared(vector: &[f32]) -> f64 {
+    vector
+        .iter()
+        .map(|value| f64::from(*value) * f64::from(*value))
+        .sum()
 }
 
-fn vector_norm(vector: &[f32]) -> f32 {
+fn vector_norm(vector: &[f32]) -> f64 {
     vector_norm_squared(vector).sqrt()
 }
 
-fn cosine_similarity(left: &[f32], right: &[f32], left_norm: f32) -> f32 {
-    let dot: f32 = left
+/// Cosine similarity computed in `f64` so any finite `f32` input yields a
+/// finite score.
+///
+/// If the result is not finite (an operand contains NaN or infinity, or the
+/// candidate is the zero vector) the score is `f32::NEG_INFINITY`, so such a
+/// candidate deterministically ranks below every real match and is excluded
+/// from hybrid score normalization.
+fn cosine_similarity(left: &[f32], right: &[f32], left_norm: f64) -> f32 {
+    let dot: f64 = left
         .iter()
         .zip(right.iter())
-        .map(|(left, right)| left * right)
+        .map(|(left, right)| f64::from(*left) * f64::from(*right))
         .sum();
-    dot / (left_norm * vector_norm(right))
+    let score = dot / (left_norm * vector_norm(right));
+    if score.is_finite() {
+        score as f32
+    } else {
+        f32::NEG_INFINITY
+    }
 }
 
 #[cfg(test)]
@@ -1256,6 +1293,163 @@ mod tests {
         );
         assert_eq!(text_weighted[0].combined_score, 0.75);
         assert_eq!(text_weighted[1].combined_score, 0.25);
+    }
+
+    #[test]
+    fn huge_magnitude_embeddings_keep_cosine_finite() {
+        let mut catalog = InMemoryRetrievalCatalog::default();
+        let (tenant, namespace) = ids();
+        let model = EmbeddingModelId::new("model-huge").unwrap();
+        let document = register_scoped_doc(
+            &mut catalog,
+            tenant.clone(),
+            namespace.clone(),
+            "doc-huge",
+            "txn-doc-huge",
+        );
+        for (ordinal, (id, vector)) in [
+            ("chunk-aligned", vec![3.0e38, 3.0e38]),
+            ("chunk-skewed", vec![3.0e38, -3.0e38]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let chunk = register_chunk_with_text(
+                &mut catalog,
+                document.id.clone(),
+                id,
+                ordinal as u32,
+                "huge".to_string(),
+                &format!("txn-{id}"),
+            );
+            register_embedding(
+                &mut catalog,
+                chunk.id,
+                &model,
+                vector,
+                &format!("txn-embedding-{id}"),
+            );
+        }
+
+        let hits = catalog
+            .search_similar(VectorSearch {
+                tenant,
+                namespace,
+                model_id: model,
+                query: vec![3.0e38, 1.0e38],
+                limit: 10,
+            })
+            .unwrap();
+
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].chunk.id, ChunkId::new("chunk-aligned").unwrap());
+        assert_eq!(hits[1].chunk.id, ChunkId::new("chunk-skewed").unwrap());
+        assert!(hits.iter().all(|hit| hit.score.is_finite()));
+        assert!((hits[0].score - 0.894_427).abs() < 1.0e-4);
+        assert!((hits[1].score - 0.447_213).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn non_finite_embeddings_rank_last_without_changing_other_scores() {
+        let mut catalog = InMemoryRetrievalCatalog::default();
+        let (tenant, namespace) = ids();
+        let model = EmbeddingModelId::new("model-nan").unwrap();
+        let document = register_scoped_doc(
+            &mut catalog,
+            tenant.clone(),
+            namespace.clone(),
+            "doc-nan",
+            "txn-doc-nan",
+        );
+        for (ordinal, (id, vector, text)) in [
+            ("chunk-good", vec![1.0, 0.0], "retrieval"),
+            ("chunk-other", vec![0.0, 1.0], "retrieval retrieval"),
+            ("chunk-bad", vec![1.0, 0.0], "retrieval retrieval"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let chunk = register_chunk_with_text(
+                &mut catalog,
+                document.id.clone(),
+                id,
+                ordinal as u32,
+                text.to_string(),
+                &format!("txn-{id}"),
+            );
+            register_embedding(
+                &mut catalog,
+                chunk.id,
+                &model,
+                vector,
+                &format!("txn-embedding-{id}"),
+            );
+        }
+        let bad_key = (ChunkId::new("chunk-bad").unwrap(), model.clone());
+
+        let hybrid = |catalog: &InMemoryRetrievalCatalog| {
+            catalog
+                .search_hybrid(HybridSearch {
+                    tenant: tenant.clone(),
+                    namespace: namespace.clone(),
+                    model_id: model.clone(),
+                    query: vec![1.0, 0.0],
+                    text_query: "retrieval".to_string(),
+                    limit: 10,
+                    vector_weight: 0.25,
+                    text_weight: 0.75,
+                })
+                .unwrap()
+        };
+        let similar = |catalog: &InMemoryRetrievalCatalog| {
+            catalog
+                .search_similar(VectorSearch {
+                    tenant: tenant.clone(),
+                    namespace: namespace.clone(),
+                    model_id: model.clone(),
+                    query: vec![1.0, 0.0],
+                    limit: 10,
+                })
+                .unwrap()
+        };
+
+        // Baseline: the finite "bad" candidate would rank first.
+        let baseline = hybrid(&catalog);
+        assert_eq!(baseline[0].chunk.id, ChunkId::new("chunk-bad").unwrap());
+        let score_of = |hits: &[HybridSearchHit], id: &str| {
+            hits.iter()
+                .find(|hit| hit.chunk.id == ChunkId::new(id).unwrap())
+                .unwrap()
+                .combined_score
+        };
+
+        for poison in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            catalog.embeddings.get_mut(&bad_key).unwrap().vector[0] = poison;
+
+            let hits = hybrid(&catalog);
+            let ids: Vec<_> = hits.iter().map(|hit| hit.chunk.id.to_string()).collect();
+            assert_eq!(ids, ["chunk-other", "chunk-good", "chunk-bad"]);
+            assert!(hits.iter().all(|hit| !hit.combined_score.is_nan()));
+            assert_eq!(
+                score_of(&hits, "chunk-good"),
+                score_of(&baseline, "chunk-good")
+            );
+            assert_eq!(
+                score_of(&hits, "chunk-other"),
+                score_of(&baseline, "chunk-other")
+            );
+            let repeat: Vec<_> = hybrid(&catalog)
+                .iter()
+                .map(|hit| hit.chunk.id.to_string())
+                .collect();
+            assert_eq!(ids, repeat);
+
+            let similar_ids: Vec<_> = similar(&catalog)
+                .iter()
+                .map(|hit| hit.chunk.id.to_string())
+                .collect();
+            assert_eq!(similar_ids, ["chunk-good", "chunk-other", "chunk-bad"]);
+        }
     }
 
     #[test]
