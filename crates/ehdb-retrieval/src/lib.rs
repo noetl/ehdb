@@ -273,6 +273,12 @@ impl InMemoryRetrievalCatalog {
         Ok(embedding)
     }
 
+    /// Returns every chunk with `document_id`, across all tenants and
+    /// namespaces.
+    ///
+    /// This is a trusted, global catalog-inspection API. Document ids are not
+    /// globally unique, so tenant-facing callers must use
+    /// [`Self::chunks_for_document_in`] instead.
     pub fn chunks_for_document(&self, document_id: &DocumentId) -> Vec<Chunk> {
         let mut chunks: Vec<_> = self
             .chunks
