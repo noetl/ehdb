@@ -928,9 +928,28 @@ mod tests {
             serde_json::json!("system-libraries//catalog/module.wasm");
         write_raw_journal(&path, &[publish]);
 
-        let reopened = LocalJsonlSystemLibraryCatalog::open(&path).unwrap();
+        let mut reopened = LocalJsonlSystemLibraryCatalog::open(&path).unwrap();
 
         assert_eq!(reopened.library_count(), 1);
+
+        // Replay-only: a new publication with a legacy-shaped path (which can
+        // arrive via serde, since `ObjectPath` deserializes unvalidated) is
+        // still rejected on the reopened catalog and never reaches disk.
+        let mut legacy_publish = publish_request("system/catalog/bootstrap", 2, '2');
+        let legacy_path = serde_json::json!("system-libraries//catalog/module-2.wasm");
+        legacy_publish.object_path = serde_json::from_value(legacy_path).unwrap();
+        assert!(reopened.publish(legacy_publish).is_err());
+        assert_eq!(reopened.library_count(), 1);
+        let after_reject = LocalJsonlSystemLibraryCatalog::open(&path).unwrap();
+        assert_eq!(after_reject.library_count(), 1);
+        drop(after_reject);
+
+        // Control: the same publication with a strict path is accepted.
+        reopened
+            .publish(publish_request("system/catalog/bootstrap", 2, '2'))
+            .unwrap();
+        assert_eq!(reopened.library_count(), 2);
+
         fs::remove_file(path).unwrap();
     }
 

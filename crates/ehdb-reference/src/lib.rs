@@ -2843,9 +2843,60 @@ mod tests {
             .join("\n");
         fs::write(&path, format!("{journal}\n")).unwrap();
 
-        let reopened = LocalReferenceRuntime::open(&path).unwrap();
+        let mut reopened = LocalReferenceRuntime::open(&path).unwrap();
 
         assert_eq!(reopened.state().catalog.snapshot_count(), 1);
+
+        // The legacy allowance is replay-only: new appends on the reopened
+        // store still get the strict snapshot-prefix and object-path checks.
+        let next_snapshot = |transaction_id: &str, path: ObjectPath| {
+            let (tenant, namespace) = ids();
+            CommitTransaction {
+                transaction_id: TransactionId::new(transaction_id).unwrap(),
+                tenant,
+                namespace,
+                mutations: vec![Mutation::Catalog(CatalogMutation::CommitSnapshot {
+                    table_id: TableId::new("tenant-a_system_executions").unwrap(),
+                    snapshot_id: SnapshotId::new("snapshot-0002").unwrap(),
+                    parent_snapshot: Some(SnapshotId::new("snapshot-0001").unwrap()),
+                    files: vec![ObjectRef {
+                        path,
+                        ..object_ref("tenant-a/placeholder.arrow")
+                    }],
+                })],
+            }
+        };
+        let outside_table = reopened
+            .append(next_snapshot(
+                "txn-0003",
+                ObjectPath::new("tenant-b/system/tables/other/snapshots/snapshot-0002/part.arrow")
+                    .unwrap(),
+            ))
+            .unwrap_err();
+        assert!(matches!(outside_table, ehdb_core::EhdbError::InvalidState(_)));
+        // `ObjectPath` deserializes without validation, so a legacy-shaped
+        // path can still arrive over the wire; the append must reject it.
+        let legacy_shaped =
+            serde_json::json!("tenant-a/system/tables/tenant-a_system_executions//part.arrow");
+        let legacy_shaped: ObjectPath = serde_json::from_value(legacy_shaped).unwrap();
+        let empty_segment = reopened
+            .append(next_snapshot("txn-0004", legacy_shaped))
+            .unwrap_err();
+        assert!(matches!(empty_segment, ehdb_core::EhdbError::Storage(_)));
+        assert_eq!(reopened.state().catalog.snapshot_count(), 1);
+        assert_eq!(reopened.replay().len(), 2);
+
+        reopened
+            .append(next_snapshot(
+                "txn-0005",
+                ObjectPath::new(
+                    "tenant-a/system/tables/tenant-a_system_executions/snapshots/snapshot-0002/part.arrow",
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(reopened.state().catalog.snapshot_count(), 2);
+
         fs::remove_file(path).unwrap();
     }
 
