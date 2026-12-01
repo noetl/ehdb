@@ -27,7 +27,25 @@ pub const MAX_FRAME_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// CRC-32 (IEEE, reflected, `0xEDB88320`) — byte-identical to the #254
 /// `crc32` (same init/xor-out, same polynomial). A shared known-answer vector in
 /// [`tests`] pins it to #254's `crc32_matches_known_vector`.
+///
+/// Table-driven, one lookup per byte instead of eight shift/xor rounds
+/// (noetl/ehdb#426). The table is built at compile time from the same
+/// polynomial, and [`crc32_bitwise`] keeps the original loop so tests can pin
+/// the two byte-for-byte: every existing frame must keep its checksum.
+/// `crc32_bitwise` is the test-only reference.
 pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ byte as u32) & 0xFF) as usize];
+    }
+    !crc
+}
+
+/// The original bit-at-a-time CRC-32. Test-only reference: kept so the
+/// table-driven [`crc32`] stays provably identical to what every frame on disk
+/// was written with.
+#[cfg(test)]
+fn crc32_bitwise(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &byte in data {
         crc ^= byte as u32;
@@ -37,6 +55,25 @@ pub fn crc32(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+const CRC32_TABLE: [u32; 256] = crc32_table();
+
+const fn crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut index = 0;
+    while index < 256 {
+        let mut crc = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        table[index] = crc;
+        index += 1;
+    }
+    table
 }
 
 /// Encode one record body into a framed byte vector (`header + body`). The body
@@ -159,6 +196,36 @@ mod tests {
     #[test]
     fn crc32_matches_known_vector() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_bitwise(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+    }
+
+    /// The table-driven CRC must equal the original bitwise loop on every
+    /// input, or frames already on disk would fail their checksum after an
+    /// upgrade. Covers every single byte, every length up to 1 KiB, and a
+    /// 1 MiB buffer (the writer's request cap) of pseudo-random bytes.
+    #[test]
+    fn table_crc32_is_byte_identical_to_the_bitwise_loop() {
+        for byte in 0..=u8::MAX {
+            assert_eq!(crc32(&[byte]), crc32_bitwise(&[byte]), "byte {byte}");
+        }
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let data: Vec<u8> = (0..(1024 * 1024))
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect();
+        for len in 0..=1024 {
+            assert_eq!(
+                crc32(&data[..len]),
+                crc32_bitwise(&data[..len]),
+                "len {len}"
+            );
+        }
+        assert_eq!(crc32(&data), crc32_bitwise(&data));
     }
 
     /// The header layout is byte-identical to #254: `magic(4 LE) + len(4 LE) +
