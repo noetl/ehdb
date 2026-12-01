@@ -30,7 +30,7 @@ pub const MAX_FRAME_BODY_BYTES: usize = 64 * 1024 * 1024;
 ///
 /// Table-driven, one lookup per byte instead of eight shift/xor rounds
 /// (noetl/ehdb#426). The table is built at compile time from the same
-/// polynomial, and [`crc32_bitwise`] keeps the original loop so tests can pin
+/// polynomial, and `crc32_bitwise` keeps the original loop so tests can pin
 /// the two byte-for-byte: every existing frame must keep its checksum.
 /// `crc32_bitwise` is the test-only reference.
 pub fn crc32(data: &[u8]) -> u32 {
