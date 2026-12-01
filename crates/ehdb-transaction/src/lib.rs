@@ -77,9 +77,7 @@ pub enum CatalogMutation {
         principal: PrincipalId,
     },
     /// Not readable by binaries that predate it (no downgrade once written).
-    DropTable {
-        table_id: TableId,
-    },
+    DropTable { table_id: TableId },
     /// Not readable by binaries that predate it (no downgrade once written).
     RevokeScan {
         table_id: TableId,

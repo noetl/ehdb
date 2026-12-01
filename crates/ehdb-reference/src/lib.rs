@@ -2873,7 +2873,10 @@ mod tests {
                     .unwrap(),
             ))
             .unwrap_err();
-        assert!(matches!(outside_table, ehdb_core::EhdbError::InvalidState(_)));
+        assert!(matches!(
+            outside_table,
+            ehdb_core::EhdbError::InvalidState(_)
+        ));
         // `ObjectPath` deserializes without validation, so a legacy-shaped
         // path can still arrive over the wire; the append must reject it.
         let legacy_shaped =
