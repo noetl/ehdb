@@ -1,6 +1,6 @@
 //! **The networked KV face — the NATS-KV replacement (noetl/ai-meta#214, #215).**
 //!
-//! [`KvStore`](ehdb_l0::KvStore) is an *in-process* D4 store: `put` takes
+//! [`KvStore`] is an *in-process* D4 store: `put` takes
 //! `&mut self`, so it lives inside whichever process owns the engine. The
 //! gateway is a different process, and the two buckets it used
 //! (`sessions`, `requests`) were NATS KV precisely because they needed a
@@ -33,7 +33,7 @@
 //! ## Bucket namespacing
 //!
 //! One store serves many logical buckets by prefixing keys `<bucket>/<key>`,
-//! mirroring NATS's `$KV.<bucket>.>` subject space. [`prefix_scan`] over
+//! mirroring NATS's `$KV.<bucket>.>` subject space. [`KvStore::prefix_scan`] over
 //! `<bucket>/` is how the gateway enumerates a bucket, which is what its
 //! `get_by_execution` routing lookup needs.
 

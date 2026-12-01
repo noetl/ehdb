@@ -5,7 +5,7 @@
 //! today gives a pool's N worker replicas one shared durable consumer so each
 //! command goes to exactly one worker. This module is that role for the EHDB bus.
 //!
-//! A [`ClaimCoordinator`] holds **one** [`ShardConsumerGroup`] per shard — the
+//! A [`ClaimCoordinator`] holds **one** [`crate::group::ShardConsumerGroup`] per shard — the
 //! shared coordinator. [`serve_claims`] exposes it over the network; every worker
 //! replica opens a [`ClaimClient`] and loops `claim_next → process → ack`. The
 //! coordinator hands each command to exactly one caller (competing consumers) and
@@ -24,11 +24,11 @@
 //! gone", so a claim connection needs its own liveness signal or a writer restart
 //! wedges every claimer silently. Two independent mechanisms cover it:
 //!
-//! 1. **TCP keepalive** on both ends ([`crate::configure_stream`]) — a dead peer
+//! 1. **TCP keepalive** on both ends (`crate::configure_stream`) — a dead peer
 //!    becomes an ordinary read error in ~11 s even when no FIN/RST ever arrives,
 //!    which is the usual case when a pod is deleted under Kubernetes.
 //! 2. **A coordinator heartbeat**, negotiated per connection: a client that asks
-//!    for one (`heartbeat_ms` on [`ClaimReq::Next`]) gets one heartbeat frame up
+//!    for one (`heartbeat_ms` on `ClaimReq::Next`) gets one heartbeat frame up
 //!    front — proving the peer speaks heartbeats, so the client's read deadline of
 //!    [`HEARTBEAT_MISS_FACTOR`] missed beats is armed for the whole connection —
 //!    and another whenever a claim has parked that long. This also catches a writer
@@ -63,12 +63,12 @@ use crate::{io_err, read_frame, write_frame, FeedWriter};
 pub const DEFAULT_POOL: &str = "shared";
 
 /// The D1 command-bus [`SubjectFn`]: derive a record's routing
-/// [`Subject`](crate::subject::Subject) — `commands.<pool>.shard.<n>` — from the
+/// [`Subject`] — `commands.<pool>.shard.<n>` — from the
 /// command notification. `<pool>` is `execution_pool` from the notification JSON
 /// the server stamps (`execute.rs` → `"execution_pool": pool_segment`, default
 /// [`DEFAULT_POOL`]); `<n>` is `shard_for_execution(execution_id, shard_count)`,
 /// byte-identical to the server/worker `shard_for`. One source of truth for the
-/// subject a worker's [`SubjectFilter`](crate::subject::SubjectFilter) matches —
+/// subject a worker's [`SubjectFilter`] matches —
 /// the honest equivalent of the NATS subject `noetl.commands.<pool>.shard.<n>`.
 pub fn d1_command_subject(shard_count: u32) -> SubjectFn<EventRecord> {
     let shard_count = shard_count.max(1);
@@ -203,7 +203,7 @@ impl<D: Dataset> Drop for PendingPoll<D> {
 use crate::{is_heartbeat, HEARTBEAT_FRAME};
 pub use crate::{DEFAULT_HEARTBEAT, HEARTBEAT_MISS_FACTOR};
 
-/// The shared per-shard claim coordinator: one [`ShardConsumerGroup`] behind an
+/// The shared per-shard claim coordinator: one [`crate::group::ShardConsumerGroup`] behind an
 /// async mutex, over the co-located writer's engine. Every worker replica claims
 /// through it, so a command is delivered to exactly one member.
 pub struct ClaimCoordinator<D: Dataset> {
@@ -435,7 +435,7 @@ where
     /// Claim the next command **matching `filter`** for `member`, **blocking**
     /// until one is available (a fresh command or an `ack_wait`-expired
     /// redelivery). `filter` is the member's subscription (a
-    /// [`SubjectFilter`](crate::subject::SubjectFilter) string, e.g.
+    /// [`SubjectFilter`] string, e.g.
     /// `commands.shared.>`); a command outside it is never assigned here — the
     /// isolation guarantee. Members sharing a filter compete exactly-once.
     /// [`claim_next`](Self::claim_next) for a specific CONNECTION, recording that
@@ -529,7 +529,7 @@ where
     /// The shard's current backlog (undelivered + in-flight-unacked) — the KEDA
     /// lag value for this shard (see [`crate::scaler`]).
     ///
-    /// ⚠ Counted off the runtime in [`LAG_SCAN_CHUNK`]-record holds, from the
+    /// ⚠ Counted off the runtime in `LAG_SCAN_CHUNK`-record holds, from the
     /// committed cursor read under the group lock (noetl/ai-meta#501). Records
     /// appended or acked while it counts may or may not be in this sample; the
     /// next tick has them.
@@ -721,7 +721,7 @@ struct ClaimResp<R> {
 /// `coordinator`. Runs until the listener errors; spawn it as a task. Each
 /// connection is one member looping `Next → (process) → Ack`.
 ///
-/// Accepted sockets get keepalive ([`crate::configure_stream`]) so a member whose
+/// Accepted sockets get keepalive (`crate::configure_stream`) so a member whose
 /// pod vanished stops holding a connection, and a `Next` that asked for
 /// heartbeats gets one every `heartbeat_ms` while it parks — the liveness half of
 /// noetl/ai-meta#208.

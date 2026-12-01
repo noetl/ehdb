@@ -161,7 +161,7 @@ where
     ///
     /// `fallback` decides where a group with no stored cursor begins. For the
     /// events feed the meaningful choice is
-    /// [`CursorFallback::Tail`](crate::cursor::CursorFallback::Tail): a wiped
+    /// [`CursorFallback::Tail`]: a wiped
     /// volume has no log to replay, and replaying a retained log into the
     /// materializers re-projects events that are already durable.
     pub fn new(
@@ -481,7 +481,7 @@ struct GroupClaimResp<R> {
 /// Accept named-group claim connections on `listener`, served from the shared
 /// `coordinator`. Runs until the listener errors; spawn it as a task.
 ///
-/// Accepted sockets get keepalive ([`crate::configure_stream`]) so a consumer
+/// Accepted sockets get keepalive (`crate::configure_stream`) so a consumer
 /// whose pod vanished stops holding a connection, and a `Next` that asked for
 /// heartbeats gets one every `heartbeat_ms` while it parks — the liveness half
 /// of noetl/ai-meta#225.

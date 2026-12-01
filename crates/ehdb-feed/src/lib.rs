@@ -125,24 +125,6 @@ pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
 /// `KEEPALIVE_IDLE + KEEPALIVE_RETRIES * KEEPALIVE_INTERVAL` ≈ 11 s.
 pub const KEEPALIVE_RETRIES: u32 = 3;
 
-/// The socket posture every ehdb-feed connection gets: `TCP_NODELAY` (a single
-/// record is delivered immediately, not Nagle-batched) **plus TCP keepalive**.
-///
-/// Keepalive is the fix for the silent wedge in noetl/ai-meta#208. Every protocol
-/// in this crate parks on a blocking read while it waits for the peer — a
-/// claimer inside `claim_next`, a subscriber inside its push loop, a publisher
-/// waiting for its durable ack. When the peer's pod dies, whether that read ever
-/// returns depends on a FIN or RST actually arriving: under Kubernetes it often
-/// does not (the veth and conntrack entry go away with the pod), so the socket is
-/// left **half-open** and the read neither yields data nor errors. Without
-/// keepalive the caller parks forever, no error is logged, and every redial path
-/// in this crate and its callers is unreachable because there is no `Err` to
-/// trigger it — which is exactly how a routine writer restart wedged dispatch
-/// with `0 of 30` commands claimed and nothing in any log.
-///
-/// With keepalive armed, the kernel probes an idle connection and a dead peer
-/// becomes an ordinary `io::Error` within ~11 s, so the existing
-/// error-then-reconnect paths do their job unchanged.
 /// The hard ceiling on a single blocking read, from `EHDB_READ_HARD_CEILING_MS`
 /// (default 300_000 = 5 minutes). `0` disables it.
 ///
@@ -174,6 +156,24 @@ pub fn hard_read_ceiling() -> Option<Duration> {
 /// Default for [`hard_read_ceiling`].
 pub const DEFAULT_READ_HARD_CEILING: Duration = Duration::from_millis(300_000);
 
+/// The socket posture every ehdb-feed connection gets: `TCP_NODELAY` (a single
+/// record is delivered immediately, not Nagle-batched) **plus TCP keepalive**.
+///
+/// Keepalive is the fix for the silent wedge in noetl/ai-meta#208. Every protocol
+/// in this crate parks on a blocking read while it waits for the peer — a
+/// claimer inside `claim_next`, a subscriber inside its push loop, a publisher
+/// waiting for its durable ack. When the peer's pod dies, whether that read ever
+/// returns depends on a FIN or RST actually arriving: under Kubernetes it often
+/// does not (the veth and conntrack entry go away with the pod), so the socket is
+/// left **half-open** and the read neither yields data nor errors. Without
+/// keepalive the caller parks forever, no error is logged, and every redial path
+/// in this crate and its callers is unreachable because there is no `Err` to
+/// trigger it — which is exactly how a routine writer restart wedged dispatch
+/// with `0 of 30` commands claimed and nothing in any log.
+///
+/// With keepalive armed, the kernel probes an idle connection and a dead peer
+/// becomes an ordinary `io::Error` within ~11 s, so the existing
+/// error-then-reconnect paths do their job unchanged.
 pub(crate) fn configure_stream(sock: &TcpStream) -> io::Result<()> {
     sock.set_nodelay(true)?;
     let keepalive = socket2::TcpKeepalive::new()
@@ -241,7 +241,7 @@ fn max_frame_bytes() -> usize {
     }
 }
 
-/// Default for [`max_frame_bytes`].
+/// Default for `max_frame_bytes`.
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> io::Result<Vec<u8>> {
