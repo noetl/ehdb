@@ -2182,14 +2182,18 @@ impl ReferenceDatabase {
                 checksum,
             } => self
                 .retrieval
-                .register_chunk(RegisterChunk {
-                    id: chunk_id.clone(),
-                    document_id: document_id.clone(),
-                    ordinal: *ordinal,
-                    text: text.clone(),
-                    checksum: checksum.clone(),
-                    transaction_id: record.transaction_id.clone(),
-                })
+                .register_chunk_in(
+                    &record.tenant,
+                    &record.namespace,
+                    RegisterChunk {
+                        id: chunk_id.clone(),
+                        document_id: document_id.clone(),
+                        ordinal: *ordinal,
+                        text: text.clone(),
+                        checksum: checksum.clone(),
+                        transaction_id: record.transaction_id.clone(),
+                    },
+                )
                 .map(|_| ()),
             RetrievalMutation::RegisterEmbedding {
                 chunk_id,
@@ -2198,13 +2202,17 @@ impl ReferenceDatabase {
                 vector,
             } => self
                 .retrieval
-                .register_embedding(RegisterEmbedding {
-                    chunk_id: chunk_id.clone(),
-                    model_id: model_id.clone(),
-                    dimensions: *dimensions,
-                    vector: vector.clone(),
-                    transaction_id: record.transaction_id.clone(),
-                })
+                .register_embedding_in(
+                    &record.tenant,
+                    &record.namespace,
+                    RegisterEmbedding {
+                        chunk_id: chunk_id.clone(),
+                        model_id: model_id.clone(),
+                        dimensions: *dimensions,
+                        vector: vector.clone(),
+                        transaction_id: record.transaction_id.clone(),
+                    },
+                )
                 .map(|_| ()),
         }
     }
