@@ -627,9 +627,11 @@ pub struct GroupClaimClient {
     /// The heartbeat interval this client asked the coordinator for (`None` =
     /// opted out; the pre-#225 wire behaviour).
     heartbeat: Option<Duration>,
-    /// How long a parked read may go quiet before the peer is declared dead.
-    /// Cleared once a peer proves it does not heartbeat, so an older coordinator
-    /// never triggers a redial loop on a genuinely idle feed.
+    /// How long a parked read may go quiet. If the peer has not yet proven it
+    /// heartbeats, the first miss replaces the heartbeat-derived deadline with
+    /// [`crate::hard_read_ceiling`]; a miss at that ceiling declares the peer
+    /// dead. `None` means heartbeat timeouts were opted out of or the hard
+    /// ceiling was explicitly disabled.
     read_deadline: Option<Duration>,
     /// Has this connection ever seen a heartbeat? Only then is a missed one
     /// evidence of a dead peer.
@@ -692,14 +694,14 @@ impl GroupClaimClient {
 
     /// Claim the next record (blocks until one matching the filter is assigned).
     ///
-    /// Parking here is unbounded by design — the events feed may legitimately be
-    /// idle for hours. What is *not* unbounded is waiting on a **dead**
-    /// coordinator: while parked this consumes the coordinator's heartbeat
-    /// frames, and once the peer has proven it heartbeats,
-    /// [`HEARTBEAT_MISS_FACTOR`](crate::HEARTBEAT_MISS_FACTOR) missed beats
-    /// return an error so the caller redials (noetl/ai-meta#225). A coordinator
-    /// that never heartbeats (a pre-#225 writer) disarms the deadline on the
-    /// first miss and liveness falls back to TCP keepalive alone.
+    /// A healthy idle events feed may remain parked for hours. While parked this
+    /// consumes the coordinator's heartbeat frames, and once the peer has proven
+    /// it heartbeats, [`HEARTBEAT_MISS_FACTOR`](crate::HEARTBEAT_MISS_FACTOR)
+    /// missed beats return an error so the caller redials (noetl/ai-meta#225).
+    /// For a coordinator that never heartbeats (a pre-#225 writer), the first
+    /// miss switches to [`crate::hard_read_ceiling`]; a miss at that ceiling
+    /// returns an error. Setting the hard ceiling to `0` explicitly falls back
+    /// to TCP keepalive alone.
     pub async fn claim_next<R: DeserializeOwned>(&mut self) -> io::Result<GroupClaimed<R>> {
         let req = serde_json::to_vec(&GroupClaimReq::Next {
             group: self.group.clone(),
