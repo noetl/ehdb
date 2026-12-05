@@ -179,7 +179,7 @@ pub mod write_failover;
 
 pub use blob::{content_digest, BlobOp, BlobRegistry, BlobStore, DATASET_D5_BLOB};
 pub use bloom::Bloom;
-pub use catalog::{Manifest, PartMeta, ReplicaLocation, SparseIndex};
+pub use catalog::{Manifest, PartMeta, PartOverlap, ReplicaLocation, SparseIndex};
 pub use columnar::{decode_columnar, encode_columnar, project_column, Column, Field};
 pub use command_queue::{
     CommandOpKind, CommandOpRecord, CommandQueue, CommandState, D2CommandQueue,
