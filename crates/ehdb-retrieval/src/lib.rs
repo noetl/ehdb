@@ -134,10 +134,20 @@ struct DocumentKey {
     id: DocumentId,
 }
 
+/// The (tenant, namespace) a chunk belongs to: its document's scope, fixed
+/// when the chunk is registered (noetl/ehdb#426).
+type Scope = (TenantId, NamespaceName);
+
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryRetrievalCatalog {
     documents: BTreeMap<DocumentKey, Document>,
     chunks: BTreeMap<ChunkId, Chunk>,
+    /// Owning scope of every chunk. `Chunk` carries only a `DocumentId`, and
+    /// document ids are unique per (tenant, namespace), not globally, so the
+    /// scope has to be recorded here rather than re-derived from the id —
+    /// re-deriving is what let one tenant's search return another tenant's
+    /// chunks when both used the same document id.
+    chunk_scopes: BTreeMap<ChunkId, Scope>,
     embeddings: BTreeMap<(ChunkId, EmbeddingModelId), Embedding>,
 }
 
@@ -167,8 +177,38 @@ impl InMemoryRetrievalCatalog {
         Ok(document)
     }
 
+    /// Register a chunk against the one document with `request.document_id`.
+    ///
+    /// ⚠ Unscoped: refused when that document id exists in more than one
+    /// (tenant, namespace), because the owner would be a guess. Callers that
+    /// know the scope (every transaction-driven path does) should use
+    /// [`Self::register_chunk_in`].
     pub fn register_chunk(&mut self, request: RegisterChunk) -> Result<Chunk> {
-        self.document_by_id(&request.document_id)?;
+        let scope = self.unique_scope_of_document(&request.document_id)?;
+        self.insert_chunk(scope, request)
+    }
+
+    /// Register a chunk against `request.document_id` **in** `tenant` /
+    /// `namespace`. A document with that id in another scope is invisible
+    /// here and answers `NotFound` (noetl/ehdb#426).
+    pub fn register_chunk_in(
+        &mut self,
+        tenant: &TenantId,
+        namespace: &NamespaceName,
+        request: RegisterChunk,
+    ) -> Result<Chunk> {
+        let key = DocumentKey {
+            tenant: tenant.clone(),
+            namespace: namespace.clone(),
+            id: request.document_id.clone(),
+        };
+        if !self.documents.contains_key(&key) {
+            return Err(EhdbError::NotFound(request.document_id.to_string()));
+        }
+        self.insert_chunk((tenant.clone(), namespace.clone()), request)
+    }
+
+    fn insert_chunk(&mut self, scope: Scope, request: RegisterChunk) -> Result<Chunk> {
         if self.chunks.contains_key(&request.id) {
             return Err(EhdbError::AlreadyExists(request.id.to_string()));
         }
@@ -181,8 +221,24 @@ impl InMemoryRetrievalCatalog {
             checksum: request.checksum,
             created_by: request.transaction_id,
         };
+        self.chunk_scopes.insert(chunk.id.clone(), scope);
         self.chunks.insert(chunk.id.clone(), chunk.clone());
         Ok(chunk)
+    }
+
+    /// Register an embedding for `request.chunk_id` **in** `tenant` /
+    /// `namespace`. A chunk owned by another scope answers `NotFound`
+    /// (noetl/ehdb#426).
+    pub fn register_embedding_in(
+        &mut self,
+        tenant: &TenantId,
+        namespace: &NamespaceName,
+        request: RegisterEmbedding,
+    ) -> Result<Embedding> {
+        if !self.chunk_in_scope(&request.chunk_id, tenant, namespace) {
+            return Err(EhdbError::NotFound(request.chunk_id.to_string()));
+        }
+        self.register_embedding(request)
     }
 
     pub fn register_embedding(&mut self, request: RegisterEmbedding) -> Result<Embedding> {
@@ -217,11 +273,39 @@ impl InMemoryRetrievalCatalog {
         Ok(embedding)
     }
 
+    /// Returns every chunk with `document_id`, across all tenants and
+    /// namespaces.
+    ///
+    /// This is a trusted, global catalog-inspection API. Document ids are not
+    /// globally unique, so tenant-facing callers must use
+    /// [`Self::chunks_for_document_in`] instead.
     pub fn chunks_for_document(&self, document_id: &DocumentId) -> Vec<Chunk> {
         let mut chunks: Vec<_> = self
             .chunks
             .values()
             .filter(|chunk| &chunk.document_id == document_id)
+            .cloned()
+            .collect();
+        chunks.sort_by_key(|chunk| chunk.ordinal);
+        chunks
+    }
+
+    /// Chunks of `document_id` in `tenant` / `namespace`, by ordinal. Unlike
+    /// [`Self::chunks_for_document`], a same-id document in another scope
+    /// contributes nothing (noetl/ehdb#426).
+    pub fn chunks_for_document_in(
+        &self,
+        tenant: &TenantId,
+        namespace: &NamespaceName,
+        document_id: &DocumentId,
+    ) -> Vec<Chunk> {
+        let mut chunks: Vec<_> = self
+            .chunks
+            .values()
+            .filter(|chunk| {
+                &chunk.document_id == document_id
+                    && self.chunk_in_scope(&chunk.id, tenant, namespace)
+            })
             .cloned()
             .collect();
         chunks.sort_by_key(|chunk| chunk.ordinal);
@@ -234,19 +318,13 @@ impl InMemoryRetrievalCatalog {
         namespace: &NamespaceName,
         needle: &str,
     ) -> Vec<Chunk> {
-        let document_ids: Vec<_> = self
-            .documents
-            .values()
-            .filter(|document| &document.tenant == tenant && &document.namespace == namespace)
-            .map(|document| document.id.clone())
-            .collect();
-
+        let needle = needle.to_lowercase();
         let mut chunks: Vec<_> = self
             .chunks
             .values()
             .filter(|chunk| {
-                document_ids.contains(&chunk.document_id)
-                    && chunk.text.to_lowercase().contains(&needle.to_lowercase())
+                self.chunk_in_scope(&chunk.id, tenant, namespace)
+                    && chunk.text.to_lowercase().contains(&needle)
             })
             .cloned()
             .collect();
@@ -269,7 +347,6 @@ impl InMemoryRetrievalCatalog {
         validate_vector("query vector", &request.query)?;
 
         let query_norm = vector_norm(&request.query);
-        let document_ids = self.document_ids_for_scope(&request.tenant, &request.namespace);
         let mut hits: Vec<_> = self
             .embeddings
             .values()
@@ -279,13 +356,10 @@ impl InMemoryRetrievalCatalog {
                 {
                     return None;
                 }
-                let chunk = self.chunks.get(&embedding.chunk_id)?;
-                if !document_ids
-                    .iter()
-                    .any(|document_id| document_id == &chunk.document_id)
-                {
+                if !self.chunk_in_scope(&embedding.chunk_id, &request.tenant, &request.namespace) {
                     return None;
                 }
+                let chunk = self.chunks.get(&embedding.chunk_id)?;
                 Some(VectorSearchHit {
                     chunk: chunk.clone(),
                     embedding: embedding.clone(),
@@ -314,15 +388,11 @@ impl InMemoryRetrievalCatalog {
             ));
         }
 
-        let document_ids = self.document_ids_for_scope(&request.tenant, &request.namespace);
         let mut hits: Vec<_> = self
             .chunks
             .values()
             .filter_map(|chunk| {
-                if !document_ids
-                    .iter()
-                    .any(|document_id| document_id == &chunk.document_id)
-                {
+                if !self.chunk_in_scope(&chunk.id, &request.tenant, &request.namespace) {
                     return None;
                 }
                 let match_count = count_text_matches(&chunk.text, &query);
@@ -355,7 +425,6 @@ impl InMemoryRetrievalCatalog {
         validate_hybrid_weights(request.vector_weight, request.text_weight)?;
 
         let query_norm = vector_norm(&request.query);
-        let document_ids = self.document_ids_for_scope(&request.tenant, &request.namespace);
         let mut hits: Vec<_> = self
             .embeddings
             .values()
@@ -365,13 +434,10 @@ impl InMemoryRetrievalCatalog {
                 {
                     return None;
                 }
-                let chunk = self.chunks.get(&embedding.chunk_id)?;
-                if !document_ids
-                    .iter()
-                    .any(|document_id| document_id == &chunk.document_id)
-                {
+                if !self.chunk_in_scope(&embedding.chunk_id, &request.tenant, &request.namespace) {
                     return None;
                 }
+                let chunk = self.chunks.get(&embedding.chunk_id)?;
                 let vector_score = cosine_similarity(&request.query, &embedding.vector, query_norm);
                 let text_match_count = count_text_matches(&chunk.text, &text_query);
                 let combined_score = request.vector_weight * vector_score
@@ -415,23 +481,36 @@ impl InMemoryRetrievalCatalog {
         self.embeddings.len()
     }
 
-    fn document_by_id(&self, document_id: &DocumentId) -> Result<&Document> {
-        self.documents
+    /// The scope of the only document with this id; refuses an id that exists
+    /// in more than one scope instead of picking the first.
+    fn unique_scope_of_document(&self, document_id: &DocumentId) -> Result<Scope> {
+        let mut owners = self
+            .documents
             .values()
-            .find(|document| &document.id == document_id)
-            .ok_or_else(|| EhdbError::NotFound(document_id.to_string()))
+            .filter(|document| &document.id == document_id);
+        let Some(first) = owners.next() else {
+            return Err(EhdbError::NotFound(document_id.to_string()));
+        };
+        if owners.next().is_some() {
+            return Err(EhdbError::InvalidState(format!(
+                "document id {document_id} exists in more than one tenant/namespace; \
+                 register the chunk with register_chunk_in"
+            )));
+        }
+        Ok((first.tenant.clone(), first.namespace.clone()))
     }
 
-    fn document_ids_for_scope(
+    fn chunk_in_scope(
         &self,
+        chunk_id: &ChunkId,
         tenant: &TenantId,
         namespace: &NamespaceName,
-    ) -> Vec<DocumentId> {
-        self.documents
-            .values()
-            .filter(|document| &document.tenant == tenant && &document.namespace == namespace)
-            .map(|document| document.id.clone())
-            .collect()
+    ) -> bool {
+        self.chunk_scopes
+            .get(chunk_id)
+            .is_some_and(|(owner_tenant, owner_namespace)| {
+                owner_tenant == tenant && owner_namespace == namespace
+            })
     }
 }
 
@@ -1580,6 +1659,172 @@ mod tests {
 
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].id, ChunkId::new("chunk-a").unwrap());
+    }
+
+    /// noetl/ehdb#426: document ids are unique per (tenant, namespace), so two
+    /// tenants may both own `doc-shared`. Before the fix every search and
+    /// listing scoped chunks by document id alone, and tenant A saw tenant B's
+    /// chunk.
+    #[test]
+    fn same_document_id_in_two_tenants_does_not_leak_chunks() {
+        let mut catalog = InMemoryRetrievalCatalog::default();
+        let tenant_a = TenantId::new("tenant-a").unwrap();
+        let tenant_b = TenantId::new("tenant-b").unwrap();
+        let namespace = NamespaceName::new("knowledge").unwrap();
+        let shared = DocumentId::new("doc-shared").unwrap();
+        let model = EmbeddingModelId::new("model-a").unwrap();
+
+        for (tenant, txn) in [(&tenant_a, "txn-0001"), (&tenant_b, "txn-0002")] {
+            catalog
+                .register_document(RegisterDocument {
+                    id: shared.clone(),
+                    tenant: tenant.clone(),
+                    namespace: namespace.clone(),
+                    source_uri: format!("artifact://{tenant}/doc.md"),
+                    content_type: "text/markdown".to_string(),
+                    transaction_id: TransactionId::new(txn).unwrap(),
+                })
+                .unwrap();
+        }
+
+        // Unscoped registration cannot tell the two owners apart.
+        assert!(matches!(
+            catalog.register_chunk(RegisterChunk {
+                id: ChunkId::new("chunk-ambiguous").unwrap(),
+                document_id: shared.clone(),
+                ordinal: 0,
+                text: "secret phrase".to_string(),
+                checksum: "sha256-x".to_string(),
+                transaction_id: TransactionId::new("txn-0003").unwrap(),
+            }),
+            Err(EhdbError::InvalidState(_))
+        ));
+
+        catalog
+            .register_chunk_in(
+                &tenant_b,
+                &namespace,
+                RegisterChunk {
+                    id: ChunkId::new("chunk-b").unwrap(),
+                    document_id: shared.clone(),
+                    ordinal: 0,
+                    text: "tenant b secret phrase".to_string(),
+                    checksum: "sha256-b".to_string(),
+                    transaction_id: TransactionId::new("txn-0004").unwrap(),
+                },
+            )
+            .unwrap();
+        catalog
+            .register_embedding_in(
+                &tenant_b,
+                &namespace,
+                RegisterEmbedding {
+                    chunk_id: ChunkId::new("chunk-b").unwrap(),
+                    model_id: model.clone(),
+                    dimensions: 2,
+                    vector: vec![1.0, 0.0],
+                    transaction_id: TransactionId::new("txn-0005").unwrap(),
+                },
+            )
+            .unwrap();
+
+        // Tenant A cannot attach to, or embed against, tenant B's objects.
+        assert!(matches!(
+            catalog.register_embedding_in(
+                &tenant_a,
+                &namespace,
+                RegisterEmbedding {
+                    chunk_id: ChunkId::new("chunk-b").unwrap(),
+                    model_id: EmbeddingModelId::new("model-b").unwrap(),
+                    dimensions: 2,
+                    vector: vec![1.0, 0.0],
+                    transaction_id: TransactionId::new("txn-0006").unwrap(),
+                },
+            ),
+            Err(EhdbError::NotFound(_))
+        ));
+        assert!(matches!(
+            catalog.register_chunk_in(
+                &tenant_a,
+                &NamespaceName::new("other").unwrap(),
+                RegisterChunk {
+                    id: ChunkId::new("chunk-other").unwrap(),
+                    document_id: shared.clone(),
+                    ordinal: 0,
+                    text: "x".to_string(),
+                    checksum: "sha256-o".to_string(),
+                    transaction_id: TransactionId::new("txn-0007").unwrap(),
+                },
+            ),
+            Err(EhdbError::NotFound(_))
+        ));
+
+        // Every read path, scoped to tenant A, sees nothing of tenant B.
+        assert!(catalog
+            .find_chunks_containing(&tenant_a, &namespace, "secret")
+            .is_empty());
+        assert!(catalog
+            .chunks_for_document_in(&tenant_a, &namespace, &shared)
+            .is_empty());
+        assert!(catalog
+            .search_text(TextSearch {
+                tenant: tenant_a.clone(),
+                namespace: namespace.clone(),
+                query: "secret".to_string(),
+                limit: 10,
+            })
+            .unwrap()
+            .is_empty());
+        assert!(catalog
+            .search_similar(VectorSearch {
+                tenant: tenant_a.clone(),
+                namespace: namespace.clone(),
+                model_id: model.clone(),
+                query: vec![1.0, 0.0],
+                limit: 10,
+            })
+            .unwrap()
+            .is_empty());
+        assert!(catalog
+            .search_hybrid(HybridSearch {
+                tenant: tenant_a.clone(),
+                namespace: namespace.clone(),
+                model_id: model.clone(),
+                query: vec![1.0, 0.0],
+                text_query: "secret".to_string(),
+                limit: 10,
+                vector_weight: 1.0,
+                text_weight: 1.0,
+            })
+            .unwrap()
+            .is_empty());
+
+        // ...and tenant B still sees its own chunk everywhere.
+        assert_eq!(
+            catalog
+                .find_chunks_containing(&tenant_b, &namespace, "secret")
+                .len(),
+            1
+        );
+        assert_eq!(
+            catalog
+                .chunks_for_document_in(&tenant_b, &namespace, &shared)
+                .len(),
+            1
+        );
+        assert_eq!(
+            catalog
+                .search_similar(VectorSearch {
+                    tenant: tenant_b.clone(),
+                    namespace: namespace.clone(),
+                    model_id: model,
+                    query: vec![1.0, 0.0],
+                    limit: 10,
+                })
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
