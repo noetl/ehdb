@@ -169,6 +169,8 @@ fn a_fresh_engine_emits_every_series_pinned_at_zero() {
         recovered_active_records: 0,
         seals: 0,
         uploads: 0,
+        uploader_errors: 0,
+        manifest_write_errors: 0,
         upload_bytes: 0,
         upload_lag_micros_total: 0,
         backfill_uploads: 0,

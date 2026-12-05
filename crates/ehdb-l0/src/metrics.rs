@@ -8,7 +8,7 @@
 //! proofs assert against.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Upper bounds, in **seconds**, for [`LagHistogram`]. Chosen around the
 /// durability SLO in `docs/spec/durability-window.md` §5 (p99 ≤ 10 s, max
@@ -162,6 +162,22 @@ pub struct L0Metrics {
     pub seals: AtomicU64,
     /// Parts durably uploaded to the object store.
     pub uploads: AtomicU64,
+    /// Background upload jobs that could not read their immutable source.
+    ///
+    /// Without this counter a vanished local part or an unreadable backfill
+    /// source makes the uploader look healthy and idle. The source error text
+    /// is available through [`Self::last_uploader_error`]; it is deliberately
+    /// not exported as a Prometheus label.
+    pub uploader_errors: AtomicU64,
+    /// Durable-manifest writes rejected by a replica substrate (or by
+    /// serialization before any replica was tried).
+    ///
+    /// Each failed `LATEST` or versioned-snapshot operation is counted. The
+    /// most recent error text is available through
+    /// [`Self::last_manifest_write_error`].
+    pub manifest_write_errors: AtomicU64,
+    last_uploader_error: Mutex<Option<String>>,
+    last_manifest_write_error: Mutex<Option<String>>,
     /// Bytes uploaded to the object store.
     pub upload_bytes: AtomicU64,
     /// Cumulative upload lag in **microseconds** (seal → object-store durable),
@@ -397,6 +413,34 @@ impl L0Metrics {
     pub(crate) fn incr_seals(&self) {
         self.seals.fetch_add(1, Ordering::Relaxed);
     }
+    pub(crate) fn record_uploader_error(&self, error: impl Into<String>) {
+        self.uploader_errors.fetch_add(1, Ordering::Relaxed);
+        *self
+            .last_uploader_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.into());
+    }
+    pub(crate) fn record_manifest_write_error(&self, error: impl Into<String>) {
+        self.manifest_write_errors.fetch_add(1, Ordering::Relaxed);
+        *self
+            .last_manifest_write_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.into());
+    }
+    /// The most recent uploader source-read error, if any.
+    pub fn last_uploader_error(&self) -> Option<String> {
+        self.last_uploader_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+    /// The most recent durable-manifest write error, if any.
+    pub fn last_manifest_write_error(&self) -> Option<String> {
+        self.last_manifest_write_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
     pub(crate) fn record_upload(&self, bytes: u64, lag_micros: u64) {
         self.uploads.fetch_add(1, Ordering::Relaxed);
         self.upload_bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -494,6 +538,8 @@ impl L0Metrics {
             recovered_active_records: self.recovered_active_records.load(Ordering::Relaxed),
             seals: self.seals.load(Ordering::Relaxed),
             uploads: self.uploads.load(Ordering::Relaxed),
+            uploader_errors: self.uploader_errors.load(Ordering::Relaxed),
+            manifest_write_errors: self.manifest_write_errors.load(Ordering::Relaxed),
             upload_bytes: self.upload_bytes.load(Ordering::Relaxed),
             upload_lag_micros_total: self.upload_lag_micros_total.load(Ordering::Relaxed),
             backfill_uploads: self.backfill_uploads.load(Ordering::Relaxed),
@@ -556,6 +602,8 @@ pub struct L0MetricsSnapshot {
     pub recovered_active_records: u64,
     pub seals: u64,
     pub uploads: u64,
+    pub uploader_errors: u64,
+    pub manifest_write_errors: u64,
     pub upload_bytes: u64,
     pub upload_lag_micros_total: u64,
     pub backfill_uploads: u64,
@@ -682,6 +730,16 @@ const SERIES: &[(&str, &str, &str)] = &[
     (
         "uploads",
         "Parts uploaded to the durable substrate.",
+        "counter",
+    ),
+    (
+        "uploader_errors",
+        "Upload jobs that could not read their immutable source.",
+        "counter",
+    ),
+    (
+        "manifest_write_errors",
+        "Durable-manifest write operations that failed.",
         "counter",
     ),
     ("upload_bytes", "Bytes uploaded.", "counter"),
@@ -842,6 +900,8 @@ impl L0MetricsSnapshot {
             "recovered_active_records" => self.recovered_active_records,
             "seals" => self.seals,
             "uploads" => self.uploads,
+            "uploader_errors" => self.uploader_errors,
+            "manifest_write_errors" => self.manifest_write_errors,
             "upload_bytes" => self.upload_bytes,
             "upload_lag_micros_total" => self.upload_lag_micros_total,
             "folds" => self.folds,
