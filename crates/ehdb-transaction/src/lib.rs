@@ -27,8 +27,24 @@ impl TransactionSequence {
         Self(1)
     }
 
+    /// The following sequence.
+    ///
+    /// # Panics
+    ///
+    /// When the sequence space is exhausted (`u64::MAX`). Code that appends
+    /// should call [`Self::try_next`], which reports exhaustion as an error;
+    /// before noetl/ehdb#426 this wrapped to `0` in release builds, an invalid
+    /// transaction sequence.
     pub fn next(self) -> Self {
-        Self(self.0 + 1)
+        self.try_next()
+            .expect("transaction sequence space exhausted at u64::MAX")
+    }
+
+    /// The following sequence, or an error once `u64::MAX` has been used.
+    pub fn try_next(self) -> Result<Self> {
+        self.0.checked_add(1).map(Self).ok_or_else(|| {
+            EhdbError::InvalidState("transaction sequence space exhausted at u64::MAX".to_string())
+        })
     }
 
     pub fn value(self) -> u64 {
@@ -222,7 +238,11 @@ impl InMemoryTransactionLog {
                 "transaction requires at least one mutation".to_string(),
             ));
         }
-        if !self.transaction_ids.insert(record.transaction_id.clone()) {
+        // Validate everything before mutating anything (noetl/ehdb#426): a
+        // record refused for its sequence must not leave its id behind in
+        // `transaction_ids`, or a corrected retry of the same transaction would
+        // be refused as a duplicate.
+        if self.transaction_ids.contains(&record.transaction_id) {
             return Err(EhdbError::AlreadyExists(record.transaction_id.to_string()));
         }
 
@@ -236,9 +256,11 @@ impl InMemoryTransactionLog {
                 record.sequence.value()
             )));
         }
+        let next_sequence = record.sequence.try_next()?;
 
+        self.transaction_ids.insert(record.transaction_id.clone());
         self.records.insert(record.sequence, record.clone());
-        self.next_sequence = Some(record.sequence.next());
+        self.next_sequence = Some(next_sequence);
         Ok(())
     }
 }
@@ -491,6 +513,9 @@ impl LocalJsonlTransactionLog {
 
     pub fn append(&mut self, request: CommitTransaction) -> Result<TransactionRecord> {
         let record = self.inner.build_record(request)?;
+        // `insert_record` also checks this, but the durable path must reject an
+        // exhausted sequence before the journal is changed.
+        record.sequence.try_next()?;
         self.append_record_to_disk(&record)?;
         self.inner.insert_record(record.clone())?;
         Ok(record)
@@ -540,9 +565,16 @@ impl LocalJsonlTransactionLog {
                 return Err(EhdbError::AlreadyExists(record.transaction_id.to_string()));
             }
             if let Some(previous) = records.last() {
-                record.sequence = previous.sequence.next();
+                record.sequence = previous.sequence.try_next()?;
             }
             records.push(record);
+        }
+
+        // Sequence exhaustion is an input error, not a write failure. Check
+        // every record, especially the batch tail whose successor is otherwise
+        // never computed while stamping the batch, before touching the file.
+        for record in &records {
+            record.sequence.try_next()?;
         }
 
         // Disk first, then the index — the same order the single-record path
@@ -904,6 +936,39 @@ mod tests {
     use ehdb_system::{SystemCapability, WasmTarget};
 
     use super::*;
+
+    #[test]
+    fn transaction_sequence_refuses_to_wrap() {
+        let last: TransactionSequence = serde_json::from_str("18446744073709551615").unwrap();
+        assert!(matches!(last.try_next(), Err(EhdbError::InvalidState(_))));
+        assert_eq!(TransactionSequence::first().try_next().unwrap().value(), 2);
+    }
+
+    #[test]
+    fn a_sequence_refusal_does_not_consume_the_transaction_id() {
+        let (tenant, namespace) = ids();
+        let mut log = InMemoryTransactionLog::default();
+        let mut record = log
+            .build_record(stream_transaction(
+                "tx-retry",
+                tenant.clone(),
+                namespace.clone(),
+                "events",
+                1,
+            ))
+            .unwrap();
+        let good_sequence = record.sequence;
+        record.sequence = good_sequence.next();
+        assert!(matches!(
+            log.insert_record(record.clone()),
+            Err(EhdbError::InvalidState(_))
+        ));
+        assert!(log.is_empty());
+
+        record.sequence = good_sequence;
+        log.insert_record(record).unwrap();
+        assert_eq!(log.len(), 1);
+    }
 
     fn ids() -> (TenantId, NamespaceName) {
         (
@@ -1292,6 +1357,43 @@ mod tests {
     }
 
     #[test]
+    fn local_jsonl_append_rejects_exhaustion_without_changing_the_journal() {
+        let path = temp_log_path("sequence-exhaustion");
+        let (tenant, namespace) = ids();
+        let mut log = LocalJsonlTransactionLog::open(&path).unwrap();
+        let persisted = log
+            .append(stream_transaction(
+                "txn-persisted",
+                tenant.clone(),
+                namespace.clone(),
+                "execution-events",
+                1,
+            ))
+            .unwrap();
+        let journal_before = fs::read(&path).unwrap();
+        log.inner.next_sequence = Some(TransactionSequence(u64::MAX));
+
+        let error = log
+            .append(stream_transaction(
+                "txn-exhausted",
+                tenant,
+                namespace,
+                "execution-events",
+                2,
+            ))
+            .unwrap_err();
+
+        assert!(matches!(error, EhdbError::InvalidState(_)));
+        assert_eq!(fs::read(&path).unwrap(), journal_before);
+        drop(log);
+
+        let reopened = LocalJsonlTransactionLog::open(&path).unwrap();
+        assert_eq!(reopened.replay(None), vec![persisted]);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn local_jsonl_log_rejects_duplicate_transaction_after_reopen() {
         let path = temp_log_path("duplicate");
         let (tenant, namespace) = ids();
@@ -1574,6 +1676,28 @@ mod append_batch_tests {
             "a refused batch must leave the file untouched"
         );
         assert_eq!(log.replay(None).len(), 0, "index must hold nothing either");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn exhausted_batch_tail_is_rejected_without_changing_the_journal() {
+        let p = tmp("sequence-exhaustion");
+        let mut log = LocalJsonlTransactionLog::open(&p).unwrap();
+        let persisted = log.append(req("persisted")).unwrap();
+        let journal_before = std::fs::read(&p).unwrap();
+        log.inner.next_sequence = Some(TransactionSequence(u64::MAX - 1));
+
+        let error = log
+            .append_batch(vec![req("penultimate"), req("exhausted-tail")])
+            .unwrap_err();
+
+        assert!(matches!(error, EhdbError::InvalidState(_)));
+        assert_eq!(std::fs::read(&p).unwrap(), journal_before);
+        drop(log);
+
+        let reopened = LocalJsonlTransactionLog::open(&p).unwrap();
+        assert_eq!(reopened.replay(None), vec![persisted]);
+
         let _ = std::fs::remove_file(&p);
     }
 }

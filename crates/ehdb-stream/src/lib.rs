@@ -28,8 +28,24 @@ impl StreamSequence {
         Self(1)
     }
 
+    /// The following sequence.
+    ///
+    /// # Panics
+    ///
+    /// When the sequence space is exhausted (`u64::MAX`). Code that appends
+    /// should call [`Self::try_next`], which reports exhaustion as an error;
+    /// before noetl/ehdb#426 this wrapped to `0` in release builds, an invalid
+    /// stream sequence.
     pub fn next(self) -> Self {
-        Self(self.0 + 1)
+        self.try_next()
+            .expect("stream sequence space exhausted at u64::MAX")
+    }
+
+    /// The following sequence, or an error once `u64::MAX` has been used.
+    pub fn try_next(self) -> Result<Self> {
+        self.0.checked_add(1).map(Self).ok_or_else(|| {
+            EhdbError::InvalidState("stream sequence space exhausted at u64::MAX".to_string())
+        })
     }
 
     pub fn value(self) -> u64 {
@@ -307,8 +323,11 @@ impl InMemoryStreamLog {
             )));
         }
 
+        // Computed before any mutation so an exhausted sequence space refuses
+        // the record instead of storing it and wrapping the cursor to 0.
+        let next_sequence = state.next_sequence.try_next()?;
         state.records.insert(record.sequence, record.clone());
-        state.next_sequence = state.next_sequence.next();
+        state.next_sequence = next_sequence;
         state.enforce_retention();
         Ok(())
     }
@@ -676,6 +695,9 @@ impl LocalJsonlStreamLog {
             transaction_id,
         };
         validate_stream_record(&record)?;
+        // `insert_record` also checks this, but the durable path must reject an
+        // exhausted sequence before the journal is changed.
+        record.sequence.try_next()?;
         let entry = StreamJournalEntry::Publish {
             tenant: tenant.clone(),
             namespace: namespace.clone(),
@@ -821,6 +843,14 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn stream_sequence_refuses_to_wrap() {
+        let last = StreamSequence::new(u64::MAX).unwrap();
+        assert!(matches!(last.try_next(), Err(EhdbError::InvalidState(_))));
+        assert_eq!(StreamSequence::first().try_next().unwrap().value(), 2);
+        assert_eq!(StreamSequence::first().next().value(), 2);
+    }
 
     fn ids() -> (TenantId, NamespaceName, StreamName) {
         (
@@ -1427,6 +1457,48 @@ mod tests {
             )
             .unwrap();
         assert_eq!(third.sequence.value(), 3);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn local_jsonl_publish_rejects_exhaustion_without_changing_the_journal() {
+        let path = temp_log_path("sequence-exhaustion");
+        let (tenant, namespace, stream) = ids();
+        let mut log = LocalJsonlStreamLog::open(&path).unwrap();
+        log.create_stream(StreamConfig {
+            tenant: tenant.clone(),
+            namespace: namespace.clone(),
+            name: stream.clone(),
+            retention: RetentionPolicy::KeepAll,
+        })
+        .unwrap();
+        let journal_before = fs::read(&path).unwrap();
+        log.inner
+            .stream_mut(&tenant, &namespace, &stream)
+            .unwrap()
+            .next_sequence = StreamSequence::new(u64::MAX).unwrap();
+
+        let error = log
+            .publish(
+                &tenant,
+                &namespace,
+                &stream,
+                Subject::new("noetl.event").unwrap(),
+                b"event".to_vec(),
+                TransactionId::new("txn-exhausted").unwrap(),
+            )
+            .unwrap_err();
+
+        assert!(matches!(error, EhdbError::InvalidState(_)));
+        assert_eq!(fs::read(&path).unwrap(), journal_before);
+        drop(log);
+
+        let reopened = LocalJsonlStreamLog::open(&path).unwrap();
+        assert!(reopened
+            .replay(&tenant, &namespace, &stream, None)
+            .unwrap()
+            .is_empty());
 
         fs::remove_file(path).unwrap();
     }
