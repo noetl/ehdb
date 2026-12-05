@@ -11,6 +11,7 @@ arrow-array.workspace = true
 arrow-flight.workspace = true
 arrow-ipc.workspace = true
 arrow-schema.workspace = true
+constant_time_eq.workspace = true
 ehdb-core.workspace = true
 ehdb-reference.workspace = true
 ehdb-retrieval.workspace = true
