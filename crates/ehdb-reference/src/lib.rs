@@ -1856,6 +1856,20 @@ impl LocalArrowIpcTableStore {
             &request.namespace,
             &request.table_name,
         )?;
+        // ⚠ Refuse a snapshot id used by any incarnation of this table id
+        // before touching the store: a dropped table's immutable objects stay
+        // at `tables/<table_id>/snapshots/<snapshot_id>/` (noetl/ehdb#456).
+        if runtime.state().catalog.is_snapshot_id_used(
+            &request.tenant,
+            &request.namespace,
+            &table_id,
+            &request.snapshot_id,
+        ) {
+            return Err(EhdbError::AlreadyExists(format!(
+                "{}.{}.{}@{}: snapshot ids are never reused, even after drop_table",
+                request.tenant, request.namespace, table_id, request.snapshot_id
+            )));
+        }
         let object_path = table_snapshot_object_path(
             &request.tenant,
             &request.namespace,
@@ -3480,6 +3494,98 @@ mod tests {
         assert!(runtime.replay().is_empty());
         assert!(!log_path.exists());
 
+        fs::remove_dir_all(object_root).unwrap();
+    }
+
+    /// noetl/ehdb#456: drop then recreate the same table name (same
+    /// `TableId`) and write again. The dropped incarnation's objects stay in
+    /// the store; the new snapshot must not collide with them.
+    #[test]
+    fn drop_and_recreate_writes_under_a_fresh_snapshot_id() {
+        let log_path = temp_log_path("arrow-ipc-drop-recreate");
+        let object_root = temp_object_root("arrow-ipc-drop-recreate");
+        let (tenant, namespace) = ids();
+        let table_name = TableName::new("executions").unwrap();
+        let store = LocalObjectStore::new(&object_root);
+        let mut runtime = LocalReferenceRuntime::open(&log_path).unwrap();
+        let write = |snapshot_id: SnapshotId, suffix: &str| WriteArrowIpcTable {
+            tenant: tenant.clone(),
+            namespace: namespace.clone(),
+            table_name: table_name.clone(),
+            snapshot_id,
+            create_transaction_id: TransactionId::new(format!("txn-create-{suffix}")).unwrap(),
+            snapshot_transaction_id: TransactionId::new(format!("txn-snapshot-{suffix}")).unwrap(),
+            file_name: "part-000.arrow".to_string(),
+            batch: arrow_batch(),
+        };
+
+        let first = LocalArrowIpcTableStore
+            .write_batch(
+                &mut runtime,
+                &store,
+                write(SnapshotId::new("snapshot-0001").unwrap(), "1"),
+            )
+            .unwrap();
+        runtime.append(drop_table_commit("txn-drop-1")).unwrap();
+        assert_eq!(runtime.state().catalog.table_count(), 0);
+
+        // Reusing the dropped incarnation's id is refused before any IO.
+        let reused = LocalArrowIpcTableStore
+            .write_batch(
+                &mut runtime,
+                &store,
+                write(SnapshotId::new("snapshot-0001").unwrap(), "2"),
+            )
+            .unwrap_err();
+        assert!(matches!(reused, EhdbError::AlreadyExists(_)), "{reused:?}");
+        assert_eq!(runtime.state().catalog.table_count(), 0);
+
+        let minted = runtime
+            .state()
+            .catalog
+            .mint_snapshot_id(&tenant, &namespace, &first.table.id)
+            .unwrap();
+        assert_ne!(minted, first.snapshot.id);
+        let second = LocalArrowIpcTableStore
+            .write_batch(&mut runtime, &store, write(minted.clone(), "2"))
+            .unwrap();
+
+        assert_eq!(second.table.id, first.table.id);
+        assert_eq!(second.snapshot.id, minted);
+        assert_ne!(second.object.path, first.object.path);
+        let batches = LocalArrowIpcTableStore
+            .read_latest(&runtime, &store, &tenant, &namespace, &table_name)
+            .unwrap();
+        assert_eq!(batches[0].num_rows(), 2);
+        // The dropped incarnation's object, at its recorded path, still reads.
+        store.get_verified(&first.object).unwrap();
+        drop(runtime);
+
+        let reopened = LocalReferenceRuntime::open(&log_path).unwrap();
+        assert_eq!(
+            reopened
+                .state()
+                .catalog
+                .latest_snapshot(&tenant, &namespace, &second.table.id)
+                .unwrap()
+                .id,
+            minted
+        );
+        assert!(reopened.state().catalog.is_snapshot_id_used(
+            &tenant,
+            &namespace,
+            &first.table.id,
+            &first.snapshot.id
+        ));
+        assert_eq!(
+            LocalArrowIpcTableStore
+                .read_latest(&reopened, &store, &tenant, &namespace, &table_name)
+                .unwrap()[0]
+                .num_rows(),
+            2
+        );
+
+        fs::remove_file(log_path).unwrap();
         fs::remove_dir_all(object_root).unwrap();
     }
 

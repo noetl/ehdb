@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ehdb_core::{
     EhdbError, NamespaceName, PrincipalId, Result, SnapshotId, TableId, TableName, TableSchema,
@@ -122,6 +122,14 @@ pub struct InMemoryCatalog {
     snapshots: BTreeMap<SnapshotKey, CatalogSnapshot>,
     latest_snapshots: BTreeMap<TableIdentity, SnapshotId>,
     scan_grants: BTreeMap<ScanGrantKey, CatalogScanGrant>,
+    /// Snapshot ids of dropped table incarnations (noetl/ehdb#456).
+    ///
+    /// ⚠ `TableId::for_table` gives a recreated table the same id, and a
+    /// snapshot's objects live under `tables/<table_id>/snapshots/<snapshot_id>/`,
+    /// immutable and never deleted by `drop_table`. A snapshot id is therefore
+    /// unique across every incarnation of a table id, not just the live one:
+    /// reusing a retired id would target the dropped table's objects.
+    retired_snapshots: BTreeSet<SnapshotKey>,
 }
 
 impl InMemoryCatalog {
@@ -175,7 +183,7 @@ impl InMemoryCatalog {
     fn commit_snapshot_inner(
         &mut self,
         request: CommitSnapshot,
-        enforce_file_prefix: bool,
+        live: bool,
     ) -> Result<CatalogSnapshot> {
         if request.files.is_empty() {
             return Err(EhdbError::InvalidState(
@@ -194,7 +202,7 @@ impl InMemoryCatalog {
                 table.tenant, table.namespace, table.id
             )));
         }
-        if enforce_file_prefix {
+        if live {
             // ⚠ Compare strictly validated segments, never string prefixes: a
             // deserialized path only meets the legacy rule, and a string
             // prefix would accept `.../tables/<id>/./x` or `.../tables/<id>//x`
@@ -234,6 +242,15 @@ impl InMemoryCatalog {
         if self.snapshots.contains_key(&key) {
             return Err(EhdbError::AlreadyExists(format!(
                 "{}.{}.{}@{}",
+                table.tenant, table.namespace, table.id, key.snapshot
+            )));
+        }
+        // Replay stays lenient: a journal is history, and refusing it here
+        // would make an existing store unopenable.
+        if live && self.retired_snapshots.contains(&key) {
+            return Err(EhdbError::AlreadyExists(format!(
+                "{}.{}.{}@{} was used by a dropped incarnation of this table; \
+                 snapshot ids are never reused",
                 table.tenant, table.namespace, table.id, key.snapshot
             )));
         }
@@ -293,7 +310,16 @@ impl InMemoryCatalog {
         };
 
         self.tables.remove(&key);
-        self.snapshots.retain(|key, _| key.table != identity);
+        let retired: Vec<SnapshotKey> = self
+            .snapshots
+            .keys()
+            .filter(|key| key.table == identity)
+            .cloned()
+            .collect();
+        for key in retired {
+            self.snapshots.remove(&key);
+            self.retired_snapshots.insert(key);
+        }
         self.latest_snapshots.remove(&identity);
         self.scan_grants.retain(|key, _| key.table != identity);
         Ok(table)
@@ -340,6 +366,63 @@ impl InMemoryCatalog {
 
     pub fn snapshot_count(&self) -> usize {
         self.snapshots.len()
+    }
+
+    /// Whether `snapshot_id` was ever committed for `table_id`, by the live
+    /// table or by any dropped incarnation of the same table id.
+    ///
+    /// A used id must not be committed again: its object path may already
+    /// hold immutable objects.
+    pub fn is_snapshot_id_used(
+        &self,
+        tenant: &TenantId,
+        namespace: &NamespaceName,
+        table_id: &TableId,
+        snapshot_id: &SnapshotId,
+    ) -> bool {
+        let key = SnapshotKey {
+            table: TableIdentity {
+                tenant: tenant.clone(),
+                namespace: namespace.clone(),
+                id: table_id.clone(),
+            },
+            snapshot: snapshot_id.clone(),
+        };
+        self.snapshots.contains_key(&key) || self.retired_snapshots.contains(&key)
+    }
+
+    /// The first `snapshot-NNNN` id never used by any incarnation of
+    /// `table_id`.
+    ///
+    /// Deterministic (a function of catalog state, which is a function of the
+    /// journal), so it is stable in tests and identical on every replica.
+    pub fn mint_snapshot_id(
+        &self,
+        tenant: &TenantId,
+        namespace: &NamespaceName,
+        table_id: &TableId,
+    ) -> Result<SnapshotId> {
+        let table = TableIdentity {
+            tenant: tenant.clone(),
+            namespace: namespace.clone(),
+            id: table_id.clone(),
+        };
+        let used = self
+            .snapshots
+            .keys()
+            .chain(self.retired_snapshots.iter())
+            .filter(|key| key.table == table)
+            .count();
+        // At most `used` candidates are taken, so this ends within
+        // `used + 1` iterations.
+        let mut n = used + 1;
+        loop {
+            let candidate = SnapshotId::new(format!("snapshot-{n:04}"))?;
+            if !self.is_snapshot_id_used(tenant, namespace, table_id, &candidate) {
+                return Ok(candidate);
+            }
+            n += 1;
+        }
     }
 
     pub fn grant_scan(&mut self, request: GrantScan) -> Result<CatalogScanGrant> {
@@ -834,6 +917,97 @@ mod tests {
                 .unwrap_err(),
             EhdbError::NotFound(_)
         ));
+    }
+
+    /// noetl/ehdb#456: a recreated table gets the same `TableId`, and the
+    /// dropped incarnation's objects stay in the store, so snapshot ids are
+    /// unique across incarnations.
+    #[test]
+    fn recreated_table_never_reuses_a_dropped_incarnations_snapshot_id() {
+        let mut catalog = InMemoryCatalog::default();
+        let table = catalog.create_table(create_table_request()).unwrap();
+        catalog
+            .commit_snapshot(commit_snapshot_request(table.id.clone(), "snapshot-0001"))
+            .unwrap();
+        catalog
+            .drop_table(drop_table_request(table.id.clone()))
+            .unwrap();
+
+        let recreated = catalog.create_table(create_table_request()).unwrap();
+        assert_eq!(recreated.id, table.id);
+        let (tenant, namespace) = (recreated.tenant.clone(), recreated.namespace.clone());
+        let reused = SnapshotId::new("snapshot-0001").unwrap();
+        assert!(catalog.is_snapshot_id_used(&tenant, &namespace, &recreated.id, &reused));
+
+        let error = catalog
+            .commit_snapshot(commit_snapshot_request(
+                recreated.id.clone(),
+                "snapshot-0001",
+            ))
+            .unwrap_err();
+        assert!(matches!(error, EhdbError::AlreadyExists(_)), "{error:?}");
+        assert_eq!(catalog.snapshot_count(), 0);
+
+        let minted = catalog
+            .mint_snapshot_id(&tenant, &namespace, &recreated.id)
+            .unwrap();
+        assert_eq!(minted.as_str(), "snapshot-0002");
+        catalog
+            .commit_snapshot(commit_snapshot_request(
+                recreated.id.clone(),
+                minted.as_str(),
+            ))
+            .unwrap();
+        assert_eq!(
+            catalog
+                .latest_snapshot(&tenant, &namespace, &recreated.id)
+                .unwrap()
+                .id,
+            minted
+        );
+        assert_eq!(
+            catalog
+                .mint_snapshot_id(&tenant, &namespace, &recreated.id)
+                .unwrap()
+                .as_str(),
+            "snapshot-0003"
+        );
+    }
+
+    #[test]
+    fn mint_snapshot_id_skips_caller_chosen_ids() {
+        let mut catalog = InMemoryCatalog::default();
+        let table = catalog.create_table(create_table_request()).unwrap();
+        catalog
+            .commit_snapshot(commit_snapshot_request(table.id.clone(), "snapshot-0002"))
+            .unwrap();
+
+        let minted = catalog
+            .mint_snapshot_id(&table.tenant, &table.namespace, &table.id)
+            .unwrap();
+
+        assert_eq!(minted.as_str(), "snapshot-0003");
+    }
+
+    /// Replay never refuses history: a journal that already reused an id after
+    /// a drop still loads.
+    #[test]
+    fn replay_accepts_a_reused_snapshot_id_after_drop() {
+        let mut catalog = InMemoryCatalog::default();
+        let table = catalog.create_table(create_table_request()).unwrap();
+        catalog
+            .commit_replayed_snapshot(commit_snapshot_request(table.id.clone(), "snapshot-0001"))
+            .unwrap();
+        catalog
+            .drop_table(drop_table_request(table.id.clone()))
+            .unwrap();
+        let recreated = catalog.create_table(create_table_request()).unwrap();
+
+        catalog
+            .commit_replayed_snapshot(commit_snapshot_request(recreated.id, "snapshot-0001"))
+            .unwrap();
+
+        assert_eq!(catalog.snapshot_count(), 1);
     }
 
     #[test]
