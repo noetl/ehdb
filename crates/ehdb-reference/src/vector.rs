@@ -69,6 +69,13 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use ehdb_core::{EhdbError, NamespaceName, Result, StreamName, TenantId, TransactionId};
+// Scoring is *shared* with retrieval, not copied: `ehdb_retrieval::cosine_similarity`
+// computes in `f64` (finite inputs such as `[3e38, 3e38]` never overflow to
+// `inf / inf = NaN`) and maps any non-finite score to `f32::NEG_INFINITY`, so with
+// the descending `total_cmp` sorts below a degenerate candidate always ranks after
+// every finite one.  Shadow / cutover parity (noetl/ehdb#457) requires this
+// projection to score exactly like `InMemoryRetrievalCatalog::search_similar`.
+use ehdb_retrieval::{cosine_similarity, vector_norm};
 use ehdb_storage::ObjectDigest;
 use ehdb_stream::{RetentionPolicy, StreamRecord, Subject, SubjectFilter};
 use ehdb_transaction::{CommitTransaction, Mutation, StreamMutation};
@@ -655,32 +662,14 @@ fn validate_vector(label: &str, vector: &[f32]) -> Result<()> {
             "{label} must contain only finite values"
         )));
     }
-    if vector_norm_squared(vector) == 0.0 {
+    // Norm in `f64`, like retrieval: tiny finite components cannot underflow
+    // to a zero norm here while retrieval accepts the same vector.
+    if vector_norm(vector) == 0.0 {
         return Err(EhdbError::InvalidState(format!(
             "{label} must not be the zero vector"
         )));
     }
     Ok(())
-}
-
-fn vector_norm_squared(vector: &[f32]) -> f32 {
-    vector.iter().map(|value| value * value).sum()
-}
-
-fn vector_norm(vector: &[f32]) -> f32 {
-    vector_norm_squared(vector).sqrt()
-}
-
-/// Cosine similarity, identical to [`ehdb_retrieval`]'s scoring so an EHDB top-k
-/// tracks the incumbent retrieval path exactly.  `left_norm` is precomputed once
-/// for the query.
-fn cosine_similarity(left: &[f32], right: &[f32], left_norm: f32) -> f32 {
-    let dot: f32 = left
-        .iter()
-        .zip(right.iter())
-        .map(|(left, right)| left * right)
-        .sum();
-    dot / (left_norm * vector_norm(right))
 }
 
 /// One authoritative Qdrant top-k hit, for the shadow parity check.

@@ -267,6 +267,18 @@ pub struct Manifest {
     pub reclaimed_through: u64,
 }
 
+/// Two parts of one partition whose sort-key ranges intersect; see
+/// [`Manifest::overlapping_parts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartOverlap {
+    pub partition: u32,
+    pub earlier_part_id: String,
+    pub later_part_id: String,
+    /// The shared sort-key range, inclusive.
+    pub overlap_min: u64,
+    pub overlap_max: u64,
+}
+
 impl Manifest {
     /// A fresh, empty manifest for `dataset`.
     pub fn empty(dataset: impl Into<String>) -> Self {
@@ -309,6 +321,51 @@ impl Manifest {
             .collect();
         hits.sort_by_key(|p| p.min_sequence);
         hits
+    }
+
+    /// Pairs of parts in the same partition whose sort-key ranges overlap
+    /// (noetl/ehdb#426, noetl/ai-meta#520). Report only: nothing is refused or
+    /// repaired here.
+    ///
+    /// The engine assumes parts in a partition do not overlap. The early break
+    /// in `read_partition_after_limited` and `Coverage::superseded` both rely
+    /// on ascending, disjoint ranges, so an overlap can make a bounded read stop
+    /// before a record it should have returned. Prod's embedded `d1_event_log`
+    /// held three such parts on 2026-11-04 until retention dropped them, and
+    /// nothing reported them. This is the read the operator, a gauge or a test
+    /// can use to see one. It is O(n log n + k), where n is the number of parts
+    /// and k is the number of overlapping pairs (which may be quadratic), and
+    /// does no part I/O.
+    ///
+    /// Each overlap is reported once as `(earlier, later)` by `min_sequence`.
+    /// When one part spans several others, each of those pairs is reported.
+    pub fn overlapping_parts(&self) -> Vec<PartOverlap> {
+        let mut by_partition: std::collections::BTreeMap<u32, Vec<&PartMeta>> =
+            std::collections::BTreeMap::new();
+        for part in &self.parts {
+            by_partition.entry(part.partition).or_default().push(part);
+        }
+        let mut overlaps = Vec::new();
+        for (partition, mut parts) in by_partition {
+            parts.sort_by_key(|p| (p.min_sequence, p.max_sequence));
+            for (i, earlier) in parts.iter().enumerate() {
+                for later in &parts[i + 1..] {
+                    // Sorted by min: once a later part starts past `earlier`'s
+                    // max, no further part can overlap it.
+                    if later.min_sequence > earlier.max_sequence {
+                        break;
+                    }
+                    overlaps.push(PartOverlap {
+                        partition,
+                        earlier_part_id: earlier.part_id.clone(),
+                        later_part_id: later.part_id.clone(),
+                        overlap_min: later.min_sequence,
+                        overlap_max: later.max_sequence.min(earlier.max_sequence),
+                    });
+                }
+            }
+        }
+        overlaps
     }
 
     /// The **durable view** written to the substrate: only parts that are
@@ -412,6 +469,59 @@ mod tests {
         let hits = m.prune(1, 0);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].part_id, "p1a");
+    }
+
+    #[test]
+    fn overlapping_parts_reports_only_same_partition_intersections() {
+        let mk = |part_id: &str, partition, min_sequence, max_sequence| PartMeta {
+            part_id: part_id.to_string(),
+            partition,
+            min_sequence,
+            max_sequence,
+            record_count: (max_sequence - min_sequence + 1),
+            byte_size: 100,
+            replicas: Vec::new(),
+            local_path: None,
+            sparse_index: idx(&[(min_sequence, 0)], 8),
+            execution_bloom: None,
+            granule_blooms: Vec::new(),
+        };
+
+        let mut clean = Manifest::empty("d1_event_log");
+        clean.push_part(mk("p0a", 0, 1, 10));
+        clean.push_part(mk("p0b", 0, 11, 20));
+        // Same range in another partition is not an overlap.
+        clean.push_part(mk("p1a", 1, 1, 20));
+        assert!(clean.overlapping_parts().is_empty());
+
+        let mut bad = Manifest::empty("d1_event_log");
+        // Insertion order is not sort order; the report must not depend on it.
+        bad.push_part(mk("big", 0, 5, 30));
+        bad.push_part(mk("a", 0, 1, 10));
+        bad.push_part(mk("b", 0, 11, 20));
+        bad.push_part(mk("c", 0, 31, 40));
+        bad.push_part(mk("touch", 0, 40, 45));
+        let overlaps = bad.overlapping_parts();
+        let pairs: Vec<(&str, &str, u64, u64)> = overlaps
+            .iter()
+            .map(|o| {
+                (
+                    o.earlier_part_id.as_str(),
+                    o.later_part_id.as_str(),
+                    o.overlap_min,
+                    o.overlap_max,
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("a", "big", 5, 10),
+                ("big", "b", 11, 20),
+                ("c", "touch", 40, 40),
+            ]
+        );
+        assert!(overlaps.iter().all(|o| o.partition == 0));
     }
 
     #[test]

@@ -9,7 +9,9 @@ use std::{
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_ipc::{reader::FileReader, writer::FileWriter};
 use arrow_schema::{Field, Schema};
-use ehdb_catalog::{CommitSnapshot, CreateTable, GrantScan, InMemoryCatalog};
+use ehdb_catalog::{
+    CommitSnapshot, CreateTable, DropTable, GrantScan, InMemoryCatalog, RevokeScan,
+};
 use ehdb_core::{
     ChunkId, ColumnSchema, ConsumerName, DataType, DocumentId, NamespaceName, SnapshotId,
     StreamName, TableName, TableSchema, TenantId, TransactionId,
@@ -1849,10 +1851,25 @@ impl LocalArrowIpcTableStore {
         store: &S,
         request: WriteArrowIpcTable,
     ) -> Result<ArrowIpcTableSnapshot> {
-        let table_id = ehdb_core::TableId::new(format!(
-            "{}_{}_{}",
-            request.tenant, request.namespace, request.table_name
-        ))?;
+        let table_id = ehdb_core::TableId::for_table(
+            &request.tenant,
+            &request.namespace,
+            &request.table_name,
+        )?;
+        // ⚠ Refuse a snapshot id used by any incarnation of this table id
+        // before touching the store: a dropped table's immutable objects stay
+        // at `tables/<table_id>/snapshots/<snapshot_id>/` (noetl/ehdb#456).
+        if runtime.state().catalog.is_snapshot_id_used(
+            &request.tenant,
+            &request.namespace,
+            &table_id,
+            &request.snapshot_id,
+        ) {
+            return Err(EhdbError::AlreadyExists(format!(
+                "{}.{}.{}@{}: snapshot ids are never reused, even after drop_table",
+                request.tenant, request.namespace, table_id, request.snapshot_id
+            )));
+        }
         let object_path = table_snapshot_object_path(
             &request.tenant,
             &request.namespace,
@@ -2010,8 +2027,20 @@ impl LocalArrowSnapshotScanner {
 
 impl ReferenceDatabase {
     pub fn apply_record(&mut self, record: &TransactionRecord) -> Result<()> {
+        self.apply_record_inner(record, false)
+    }
+
+    fn apply_replayed_record(&mut self, record: &TransactionRecord) -> Result<()> {
+        self.apply_record_inner(record, true)
+    }
+
+    fn apply_record_inner(
+        &mut self,
+        record: &TransactionRecord,
+        allow_legacy_snapshot_paths: bool,
+    ) -> Result<()> {
         for mutation in &record.mutations {
-            self.apply_mutation(record, mutation)?;
+            self.apply_mutation(record, mutation, allow_legacy_snapshot_paths)?;
         }
         Ok(())
     }
@@ -2021,17 +2050,26 @@ impl ReferenceDatabase {
         records: impl IntoIterator<Item = &'a TransactionRecord>,
     ) -> Result<()> {
         for record in records {
-            self.apply_record(record)?;
+            self.apply_replayed_record(record)?;
         }
         Ok(())
     }
 
-    fn apply_mutation(&mut self, record: &TransactionRecord, mutation: &Mutation) -> Result<()> {
+    fn apply_mutation(
+        &mut self,
+        record: &TransactionRecord,
+        mutation: &Mutation,
+        allow_legacy_snapshot_paths: bool,
+    ) -> Result<()> {
         match mutation {
-            Mutation::Catalog(mutation) => self.apply_catalog(record, mutation),
+            Mutation::Catalog(mutation) => {
+                self.apply_catalog(record, mutation, allow_legacy_snapshot_paths)
+            }
             Mutation::Stream(mutation) => self.apply_stream(record, mutation),
             Mutation::Retrieval(mutation) => self.apply_retrieval(record, mutation),
-            Mutation::System(mutation) => self.apply_system(record, mutation),
+            Mutation::System(mutation) => {
+                self.apply_system(record, mutation, allow_legacy_snapshot_paths)
+            }
             Mutation::Storage(mutation) => self.apply_storage(mutation),
         }
     }
@@ -2040,6 +2078,7 @@ impl ReferenceDatabase {
         &mut self,
         record: &TransactionRecord,
         mutation: &CatalogMutation,
+        allow_legacy_snapshot_paths: bool,
     ) -> Result<()> {
         match mutation {
             CatalogMutation::CreateTable {
@@ -2067,9 +2106,8 @@ impl ReferenceDatabase {
                 snapshot_id,
                 parent_snapshot,
                 files,
-            } => self
-                .catalog
-                .commit_snapshot(CommitSnapshot {
+            } => {
+                let request = CommitSnapshot {
                     tenant: record.tenant.clone(),
                     namespace: record.namespace.clone(),
                     table_id: table_id.clone(),
@@ -2077,8 +2115,14 @@ impl ReferenceDatabase {
                     parent_snapshot: parent_snapshot.clone(),
                     files: files.clone(),
                     transaction_id: record.transaction_id.clone(),
-                })
-                .map(|_| ()),
+                };
+                if allow_legacy_snapshot_paths {
+                    self.catalog.commit_replayed_snapshot(request)
+                } else {
+                    self.catalog.commit_snapshot(request)
+                }
+                .map(|_| ())
+            }
             CatalogMutation::GrantScan {
                 table_id,
                 principal,
@@ -2090,6 +2134,26 @@ impl ReferenceDatabase {
                     table_id: table_id.clone(),
                     principal: principal.clone(),
                     transaction_id: record.transaction_id.clone(),
+                })
+                .map(|_| ()),
+            CatalogMutation::DropTable { table_id } => self
+                .catalog
+                .drop_table(DropTable {
+                    tenant: record.tenant.clone(),
+                    namespace: record.namespace.clone(),
+                    table_id: table_id.clone(),
+                })
+                .map(|_| ()),
+            CatalogMutation::RevokeScan {
+                table_id,
+                principal,
+            } => self
+                .catalog
+                .revoke_scan(RevokeScan {
+                    tenant: record.tenant.clone(),
+                    namespace: record.namespace.clone(),
+                    table_id: table_id.clone(),
+                    principal: principal.clone(),
                 })
                 .map(|_| ()),
         }
@@ -2182,14 +2246,18 @@ impl ReferenceDatabase {
                 checksum,
             } => self
                 .retrieval
-                .register_chunk(RegisterChunk {
-                    id: chunk_id.clone(),
-                    document_id: document_id.clone(),
-                    ordinal: *ordinal,
-                    text: text.clone(),
-                    checksum: checksum.clone(),
-                    transaction_id: record.transaction_id.clone(),
-                })
+                .register_chunk_in(
+                    &record.tenant,
+                    &record.namespace,
+                    RegisterChunk {
+                        id: chunk_id.clone(),
+                        document_id: document_id.clone(),
+                        ordinal: *ordinal,
+                        text: text.clone(),
+                        checksum: checksum.clone(),
+                        transaction_id: record.transaction_id.clone(),
+                    },
+                )
                 .map(|_| ()),
             RetrievalMutation::RegisterEmbedding {
                 chunk_id,
@@ -2198,13 +2266,17 @@ impl ReferenceDatabase {
                 vector,
             } => self
                 .retrieval
-                .register_embedding(RegisterEmbedding {
-                    chunk_id: chunk_id.clone(),
-                    model_id: model_id.clone(),
-                    dimensions: *dimensions,
-                    vector: vector.clone(),
-                    transaction_id: record.transaction_id.clone(),
-                })
+                .register_embedding_in(
+                    &record.tenant,
+                    &record.namespace,
+                    RegisterEmbedding {
+                        chunk_id: chunk_id.clone(),
+                        model_id: model_id.clone(),
+                        dimensions: *dimensions,
+                        vector: vector.clone(),
+                        transaction_id: record.transaction_id.clone(),
+                    },
+                )
                 .map(|_| ()),
         }
     }
@@ -2213,6 +2285,7 @@ impl ReferenceDatabase {
         &mut self,
         record: &TransactionRecord,
         mutation: &SystemMutation,
+        allow_legacy_object_paths: bool,
     ) -> Result<()> {
         match mutation {
             SystemMutation::PublishLibrary {
@@ -2224,9 +2297,8 @@ impl ReferenceDatabase {
                 object_path,
                 byte_len,
                 capabilities,
-            } => self
-                .system
-                .publish(PublishSystemLibrary {
+            } => {
+                let request = PublishSystemLibrary {
                     path: path.clone(),
                     revision: *revision,
                     digest: digest.clone(),
@@ -2236,8 +2308,14 @@ impl ReferenceDatabase {
                     byte_len: *byte_len,
                     capabilities: capabilities.clone(),
                     transaction_id: record.transaction_id.clone(),
-                })
-                .map(|_| ()),
+                };
+                if allow_legacy_object_paths {
+                    self.system.publish_replayed(request)
+                } else {
+                    self.system.publish(request)
+                }
+                .map(|_| ())
+            }
             SystemMutation::BindLibrary {
                 path,
                 environment,
@@ -2527,6 +2605,7 @@ mod tests {
         PrincipalId, SnapshotId, StreamName, TableId, TableName, TableSchema, TenantId,
         TransactionId,
     };
+    use ehdb_retrieval::{HybridSearch, VectorSearch};
     use ehdb_storage::{
         plan_replication, CloudProvider, DataGravityShard, GeoLocation, ImmutableObjectStore,
         LocalObjectStore, ObjectDigest, ObjectPath, ObjectPlacement, ObjectRef, ObjectReplica,
@@ -2659,6 +2738,31 @@ mod tests {
         }
     }
 
+    fn revoke_scan_commit(transaction_id: &str, principal: &str) -> CommitTransaction {
+        let (tenant, namespace) = ids();
+        CommitTransaction {
+            transaction_id: TransactionId::new(transaction_id).unwrap(),
+            tenant,
+            namespace,
+            mutations: vec![Mutation::Catalog(CatalogMutation::RevokeScan {
+                table_id: TableId::new("tenant-a_system_executions").unwrap(),
+                principal: PrincipalId::new(principal).unwrap(),
+            })],
+        }
+    }
+
+    fn drop_table_commit(transaction_id: &str) -> CommitTransaction {
+        let (tenant, namespace) = ids();
+        CommitTransaction {
+            transaction_id: TransactionId::new(transaction_id).unwrap(),
+            tenant,
+            namespace,
+            mutations: vec![Mutation::Catalog(CatalogMutation::DropTable {
+                table_id: TableId::new("tenant-a_system_executions").unwrap(),
+            })],
+        }
+    }
+
     fn object_ref(path: &str) -> ObjectRef {
         ObjectRef {
             path: ObjectPath::new(path).unwrap(),
@@ -2702,6 +2806,375 @@ mod tests {
             .catalog
             .can_scan(&tenant, &namespace, &table_id, &principal));
         assert_eq!(reopened.replay().len(), 3);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn local_runtime_replays_scan_revocation_and_table_drop() {
+        let path = temp_log_path("runtime-catalog-removals");
+        let mut runtime = LocalReferenceRuntime::open(&path).unwrap();
+        runtime.append(create_table_commit("txn-0001")).unwrap();
+        runtime.append(commit_snapshot_commit("txn-0002")).unwrap();
+        runtime
+            .append(grant_scan_commit("txn-0003", "worker-system"))
+            .unwrap();
+        runtime
+            .append(revoke_scan_commit("txn-0004", "worker-system"))
+            .unwrap();
+        assert_eq!(runtime.state().catalog.scan_grant_count(), 0);
+        runtime.append(drop_table_commit("txn-0005")).unwrap();
+        assert_eq!(runtime.state().catalog.table_count(), 0);
+        assert_eq!(runtime.state().catalog.snapshot_count(), 0);
+        drop(runtime);
+
+        let reopened = LocalReferenceRuntime::open(&path).unwrap();
+        assert_eq!(reopened.state().catalog.table_count(), 0);
+        assert_eq!(reopened.state().catalog.snapshot_count(), 0);
+        assert_eq!(reopened.state().catalog.scan_grant_count(), 0);
+        assert_eq!(reopened.replay().len(), 5);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn local_runtime_replays_legacy_snapshot_paths() {
+        let path = temp_log_path("runtime-legacy-snapshot-path");
+        let mut log = InMemoryTransactionLog::default();
+        log.append(create_table_commit("txn-0001")).unwrap();
+        let (tenant, namespace) = ids();
+        log.append(CommitTransaction {
+            transaction_id: TransactionId::new("txn-0002").unwrap(),
+            tenant,
+            namespace,
+            mutations: vec![Mutation::Catalog(CatalogMutation::CommitSnapshot {
+                table_id: TableId::new("tenant-a_system_executions").unwrap(),
+                snapshot_id: SnapshotId::new("snapshot-0001").unwrap(),
+                parent_snapshot: None,
+                files: vec![object_ref(
+                    "tenant-b/system/tables/other/snapshots/snapshot-0001/part-000.arrow",
+                )],
+            })],
+        })
+        .unwrap();
+        let journal = log
+            .replay(None)
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        fs::write(&path, format!("{journal}\n")).unwrap();
+
+        let mut reopened = LocalReferenceRuntime::open(&path).unwrap();
+
+        assert_eq!(reopened.state().catalog.snapshot_count(), 1);
+
+        // The legacy allowance is replay-only: new appends on the reopened
+        // store still get the strict snapshot-prefix and object-path checks.
+        let next_snapshot = |transaction_id: &str, path: ObjectPath| {
+            let (tenant, namespace) = ids();
+            CommitTransaction {
+                transaction_id: TransactionId::new(transaction_id).unwrap(),
+                tenant,
+                namespace,
+                mutations: vec![Mutation::Catalog(CatalogMutation::CommitSnapshot {
+                    table_id: TableId::new("tenant-a_system_executions").unwrap(),
+                    snapshot_id: SnapshotId::new("snapshot-0002").unwrap(),
+                    parent_snapshot: Some(SnapshotId::new("snapshot-0001").unwrap()),
+                    files: vec![ObjectRef {
+                        path,
+                        ..object_ref("tenant-a/placeholder.arrow")
+                    }],
+                })],
+            }
+        };
+        let outside_table = reopened
+            .append(next_snapshot(
+                "txn-0003",
+                ObjectPath::new("tenant-b/system/tables/other/snapshots/snapshot-0002/part.arrow")
+                    .unwrap(),
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            outside_table,
+            ehdb_core::EhdbError::InvalidState(_)
+        ));
+        // `ObjectPath` deserializes with the lenient persisted rule, so a
+        // legacy-shaped path can still arrive over the wire; the append must
+        // reject it. Root-escaping paths never deserialize at all.
+        let wire_with_path = |path: &str| {
+            let mut wire = serde_json::to_value(next_snapshot(
+                "txn-0004",
+                ObjectPath::new("tenant-a/placeholder.arrow").unwrap(),
+            ))
+            .unwrap();
+            wire["mutations"][0]["Catalog"]["CommitSnapshot"]["files"][0]["path"] =
+                serde_json::json!(path);
+            serde_json::from_value::<CommitTransaction>(wire)
+        };
+        assert!(wire_with_path("tenant-a/other.arrow").is_ok());
+        for escaping in [
+            "/tmp/x",
+            "../../x",
+            "tenant-a/system/tables/tenant-a_system_executions/../../escape",
+        ] {
+            assert!(wire_with_path(escaping).is_err(), "{escaping}");
+        }
+        let legacy_shaped =
+            serde_json::json!("tenant-a/system/tables/tenant-a_system_executions//part.arrow");
+        let legacy_shaped: ObjectPath = serde_json::from_value(legacy_shaped).unwrap();
+        let empty_segment = reopened
+            .append(next_snapshot("txn-0004", legacy_shaped))
+            .unwrap_err();
+        assert!(matches!(empty_segment, ehdb_core::EhdbError::Storage(_)));
+        assert_eq!(reopened.state().catalog.snapshot_count(), 1);
+        assert_eq!(reopened.replay().len(), 2);
+
+        reopened
+            .append(next_snapshot(
+                "txn-0005",
+                ObjectPath::new(
+                    "tenant-a/system/tables/tenant-a_system_executions/snapshots/snapshot-0002/part.arrow",
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(reopened.state().catalog.snapshot_count(), 2);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn retrieval_replay_keeps_same_document_id_tenants_isolated_after_reopen() {
+        let path = temp_log_path("retrieval-scope-reopen");
+        let namespace = NamespaceName::new("knowledge").unwrap();
+        let tenant_a = TenantId::new("tenant-a").unwrap();
+        let tenant_b = TenantId::new("tenant-b").unwrap();
+        let document = DocumentId::new("shared-document").unwrap();
+        let model = EmbeddingModelId::new("embedding-model").unwrap();
+        let chunk_a = ChunkId::new("tenant-a-chunk").unwrap();
+        let chunk_b = ChunkId::new("tenant-b-chunk").unwrap();
+        let mut runtime = LocalReferenceRuntime::open(&path).unwrap();
+
+        for (tenant, transaction, chunk, text, vector) in [
+            (
+                tenant_a.clone(),
+                "txn-tenant-a",
+                chunk_a.clone(),
+                "alpha tenant context",
+                vec![1.0, 0.0],
+            ),
+            (
+                tenant_b.clone(),
+                "txn-tenant-b",
+                chunk_b.clone(),
+                "beta tenant context",
+                vec![0.0, 1.0],
+            ),
+        ] {
+            runtime
+                .append(CommitTransaction {
+                    transaction_id: TransactionId::new(transaction).unwrap(),
+                    tenant,
+                    namespace: namespace.clone(),
+                    mutations: vec![
+                        Mutation::Retrieval(RetrievalMutation::RegisterDocument {
+                            document_id: document.clone(),
+                            source_uri: format!("artifact://{transaction}/source.md"),
+                            content_type: "text/markdown".to_string(),
+                        }),
+                        Mutation::Retrieval(RetrievalMutation::RegisterChunk {
+                            document_id: document.clone(),
+                            chunk_id: chunk.clone(),
+                            ordinal: 0,
+                            text: text.to_string(),
+                            checksum: format!("checksum-{transaction}"),
+                        }),
+                        Mutation::Retrieval(RetrievalMutation::RegisterEmbedding {
+                            chunk_id: chunk,
+                            model_id: model.clone(),
+                            dimensions: 2,
+                            vector,
+                        }),
+                    ],
+                })
+                .unwrap();
+        }
+        drop(runtime);
+
+        let reopened = LocalReferenceRuntime::open(&path).unwrap();
+        let retrieval = &reopened.state().retrieval;
+
+        let tenant_a_text = retrieval
+            .search_text(TextSearch {
+                tenant: tenant_a.clone(),
+                namespace: namespace.clone(),
+                query: "tenant context".to_string(),
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(tenant_a_text.len(), 1);
+        assert_eq!(tenant_a_text[0].chunk.id, chunk_a);
+        assert!(retrieval
+            .search_text(TextSearch {
+                tenant: tenant_a.clone(),
+                namespace: namespace.clone(),
+                query: "beta".to_string(),
+                limit: 10,
+            })
+            .unwrap()
+            .is_empty());
+
+        let tenant_b_text = retrieval
+            .search_text(TextSearch {
+                tenant: tenant_b.clone(),
+                namespace: namespace.clone(),
+                query: "tenant context".to_string(),
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(tenant_b_text.len(), 1);
+        assert_eq!(tenant_b_text[0].chunk.id, chunk_b);
+        assert!(retrieval
+            .search_text(TextSearch {
+                tenant: tenant_b.clone(),
+                namespace: namespace.clone(),
+                query: "alpha".to_string(),
+                limit: 10,
+            })
+            .unwrap()
+            .is_empty());
+
+        let tenant_a_vector = retrieval
+            .search_similar(VectorSearch {
+                tenant: tenant_a.clone(),
+                namespace: namespace.clone(),
+                model_id: model.clone(),
+                query: vec![0.0, 1.0],
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(tenant_a_vector.len(), 1);
+        assert_eq!(tenant_a_vector[0].chunk.id, chunk_a);
+
+        let tenant_b_vector = retrieval
+            .search_similar(VectorSearch {
+                tenant: tenant_b.clone(),
+                namespace: namespace.clone(),
+                model_id: model.clone(),
+                query: vec![1.0, 0.0],
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(tenant_b_vector.len(), 1);
+        assert_eq!(tenant_b_vector[0].chunk.id, chunk_b);
+
+        let tenant_a_hybrid = retrieval
+            .search_hybrid(HybridSearch {
+                tenant: tenant_a,
+                namespace: namespace.clone(),
+                model_id: model.clone(),
+                query: vec![1.0, 0.0],
+                text_query: "tenant context".to_string(),
+                limit: 10,
+                vector_weight: 1.0,
+                text_weight: 1.0,
+            })
+            .unwrap();
+        assert_eq!(tenant_a_hybrid.len(), 1);
+        assert_eq!(tenant_a_hybrid[0].chunk.id, chunk_a);
+
+        let tenant_b_hybrid = retrieval
+            .search_hybrid(HybridSearch {
+                tenant: tenant_b,
+                namespace,
+                model_id: model,
+                query: vec![0.0, 1.0],
+                text_query: "tenant context".to_string(),
+                limit: 10,
+                vector_weight: 1.0,
+                text_weight: 1.0,
+            })
+            .unwrap();
+        assert_eq!(tenant_b_hybrid.len(), 1);
+        assert_eq!(tenant_b_hybrid[0].chunk.id, chunk_b);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    /// noetl/ehdb#426: a transaction in one tenant cannot attach a chunk to, or
+    /// embed against, another tenant's document or chunk. The refused commit
+    /// leaves both the log and the replayed state untouched.
+    #[test]
+    fn retrieval_append_refuses_cross_tenant_chunk_and_embedding() {
+        let path = temp_log_path("retrieval-cross-tenant-append");
+        let namespace = NamespaceName::new("knowledge").unwrap();
+        let tenant_a = TenantId::new("tenant-a").unwrap();
+        let tenant_b = TenantId::new("tenant-b").unwrap();
+        let document = DocumentId::new("tenant-a-document").unwrap();
+        let model = EmbeddingModelId::new("embedding-model").unwrap();
+        let chunk_a = ChunkId::new("tenant-a-chunk").unwrap();
+        let mut runtime = LocalReferenceRuntime::open(&path).unwrap();
+
+        runtime
+            .append(CommitTransaction {
+                transaction_id: TransactionId::new("txn-tenant-a").unwrap(),
+                tenant: tenant_a,
+                namespace: namespace.clone(),
+                mutations: vec![
+                    Mutation::Retrieval(RetrievalMutation::RegisterDocument {
+                        document_id: document.clone(),
+                        source_uri: "artifact://tenant-a/source.md".to_string(),
+                        content_type: "text/markdown".to_string(),
+                    }),
+                    Mutation::Retrieval(RetrievalMutation::RegisterChunk {
+                        document_id: document.clone(),
+                        chunk_id: chunk_a.clone(),
+                        ordinal: 0,
+                        text: "alpha tenant context".to_string(),
+                        checksum: "checksum-a".to_string(),
+                    }),
+                ],
+            })
+            .unwrap();
+
+        let chunk_error = runtime
+            .append(CommitTransaction {
+                transaction_id: TransactionId::new("txn-tenant-b-chunk").unwrap(),
+                tenant: tenant_b.clone(),
+                namespace: namespace.clone(),
+                mutations: vec![Mutation::Retrieval(RetrievalMutation::RegisterChunk {
+                    document_id: document,
+                    chunk_id: ChunkId::new("tenant-b-chunk").unwrap(),
+                    ordinal: 0,
+                    text: "beta injected context".to_string(),
+                    checksum: "checksum-b".to_string(),
+                })],
+            })
+            .unwrap_err();
+        assert!(matches!(chunk_error, EhdbError::NotFound(_)));
+
+        let embedding_error = runtime
+            .append(CommitTransaction {
+                transaction_id: TransactionId::new("txn-tenant-b-embedding").unwrap(),
+                tenant: tenant_b,
+                namespace: namespace.clone(),
+                mutations: vec![Mutation::Retrieval(RetrievalMutation::RegisterEmbedding {
+                    chunk_id: chunk_a,
+                    model_id: model,
+                    dimensions: 2,
+                    vector: vec![1.0, 0.0],
+                })],
+            })
+            .unwrap_err();
+        assert!(matches!(embedding_error, EhdbError::NotFound(_)));
+        drop(runtime);
+
+        let reopened = LocalReferenceRuntime::open(&path).unwrap();
+        assert_eq!(reopened.replay().len(), 1);
+        assert_eq!(reopened.state().retrieval.chunk_count(), 1);
+        assert_eq!(reopened.state().retrieval.embedding_count(), 0);
 
         fs::remove_file(path).unwrap();
     }
@@ -3021,6 +3494,98 @@ mod tests {
         assert!(runtime.replay().is_empty());
         assert!(!log_path.exists());
 
+        fs::remove_dir_all(object_root).unwrap();
+    }
+
+    /// noetl/ehdb#456: drop then recreate the same table name (same
+    /// `TableId`) and write again. The dropped incarnation's objects stay in
+    /// the store; the new snapshot must not collide with them.
+    #[test]
+    fn drop_and_recreate_writes_under_a_fresh_snapshot_id() {
+        let log_path = temp_log_path("arrow-ipc-drop-recreate");
+        let object_root = temp_object_root("arrow-ipc-drop-recreate");
+        let (tenant, namespace) = ids();
+        let table_name = TableName::new("executions").unwrap();
+        let store = LocalObjectStore::new(&object_root);
+        let mut runtime = LocalReferenceRuntime::open(&log_path).unwrap();
+        let write = |snapshot_id: SnapshotId, suffix: &str| WriteArrowIpcTable {
+            tenant: tenant.clone(),
+            namespace: namespace.clone(),
+            table_name: table_name.clone(),
+            snapshot_id,
+            create_transaction_id: TransactionId::new(format!("txn-create-{suffix}")).unwrap(),
+            snapshot_transaction_id: TransactionId::new(format!("txn-snapshot-{suffix}")).unwrap(),
+            file_name: "part-000.arrow".to_string(),
+            batch: arrow_batch(),
+        };
+
+        let first = LocalArrowIpcTableStore
+            .write_batch(
+                &mut runtime,
+                &store,
+                write(SnapshotId::new("snapshot-0001").unwrap(), "1"),
+            )
+            .unwrap();
+        runtime.append(drop_table_commit("txn-drop-1")).unwrap();
+        assert_eq!(runtime.state().catalog.table_count(), 0);
+
+        // Reusing the dropped incarnation's id is refused before any IO.
+        let reused = LocalArrowIpcTableStore
+            .write_batch(
+                &mut runtime,
+                &store,
+                write(SnapshotId::new("snapshot-0001").unwrap(), "2"),
+            )
+            .unwrap_err();
+        assert!(matches!(reused, EhdbError::AlreadyExists(_)), "{reused:?}");
+        assert_eq!(runtime.state().catalog.table_count(), 0);
+
+        let minted = runtime
+            .state()
+            .catalog
+            .mint_snapshot_id(&tenant, &namespace, &first.table.id)
+            .unwrap();
+        assert_ne!(minted, first.snapshot.id);
+        let second = LocalArrowIpcTableStore
+            .write_batch(&mut runtime, &store, write(minted.clone(), "2"))
+            .unwrap();
+
+        assert_eq!(second.table.id, first.table.id);
+        assert_eq!(second.snapshot.id, minted);
+        assert_ne!(second.object.path, first.object.path);
+        let batches = LocalArrowIpcTableStore
+            .read_latest(&runtime, &store, &tenant, &namespace, &table_name)
+            .unwrap();
+        assert_eq!(batches[0].num_rows(), 2);
+        // The dropped incarnation's object, at its recorded path, still reads.
+        store.get_verified(&first.object).unwrap();
+        drop(runtime);
+
+        let reopened = LocalReferenceRuntime::open(&log_path).unwrap();
+        assert_eq!(
+            reopened
+                .state()
+                .catalog
+                .latest_snapshot(&tenant, &namespace, &second.table.id)
+                .unwrap()
+                .id,
+            minted
+        );
+        assert!(reopened.state().catalog.is_snapshot_id_used(
+            &tenant,
+            &namespace,
+            &first.table.id,
+            &first.snapshot.id
+        ));
+        assert_eq!(
+            LocalArrowIpcTableStore
+                .read_latest(&reopened, &store, &tenant, &namespace, &table_name)
+                .unwrap()[0]
+                .num_rows(),
+            2
+        );
+
+        fs::remove_file(log_path).unwrap();
         fs::remove_dir_all(object_root).unwrap();
     }
 

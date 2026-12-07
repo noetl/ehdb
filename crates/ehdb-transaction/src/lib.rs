@@ -27,8 +27,24 @@ impl TransactionSequence {
         Self(1)
     }
 
+    /// The following sequence.
+    ///
+    /// # Panics
+    ///
+    /// When the sequence space is exhausted (`u64::MAX`). Code that appends
+    /// should call [`Self::try_next`], which reports exhaustion as an error;
+    /// before noetl/ehdb#426 this wrapped to `0` in release builds, an invalid
+    /// transaction sequence.
     pub fn next(self) -> Self {
-        Self(self.0 + 1)
+        self.try_next()
+            .expect("transaction sequence space exhausted at u64::MAX")
+    }
+
+    /// The following sequence, or an error once `u64::MAX` has been used.
+    pub fn try_next(self) -> Result<Self> {
+        self.0.checked_add(1).map(Self).ok_or_else(|| {
+            EhdbError::InvalidState("transaction sequence space exhausted at u64::MAX".to_string())
+        })
     }
 
     pub fn value(self) -> u64 {
@@ -46,6 +62,18 @@ pub enum Mutation {
     Storage(StorageMutation),
 }
 
+/// Catalog mutations recorded in the transaction journal.
+///
+/// The enum is externally tagged (`{"DropTable": {...}}`), so variants are
+/// persisted by name. Journal compatibility rules:
+///
+/// - Only append new variants; never rename, remove or reshape an existing
+///   one, or journals already on disk stop replaying.
+/// - Adding a variant is forward-compatible only: a newer binary replays any
+///   older journal, but an older binary cannot open a journal that contains a
+///   variant it does not know. `DropTable` and `RevokeScan` were added after
+///   `CreateTable`/`CommitSnapshot`/`GrantScan`; once either is written, the
+///   store can no longer be downgraded to a binary that predates them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum CatalogMutation {
@@ -61,6 +89,13 @@ pub enum CatalogMutation {
         files: Vec<ObjectRef>,
     },
     GrantScan {
+        table_id: TableId,
+        principal: PrincipalId,
+    },
+    /// Not readable by binaries that predate it (no downgrade once written).
+    DropTable { table_id: TableId },
+    /// Not readable by binaries that predate it (no downgrade once written).
+    RevokeScan {
         table_id: TableId,
         principal: PrincipalId,
     },
@@ -193,7 +228,7 @@ impl InMemoryTransactionLog {
     fn build_record(&self, request: CommitTransaction) -> Result<TransactionRecord> {
         validate_transaction_id(&request.transaction_id)?;
         validate_tenant_namespace(&request.tenant, &request.namespace)?;
-        validate_mutations(&request.mutations)?;
+        validate_mutations(&request.mutations, false)?;
         if request.mutations.is_empty() {
             return Err(EhdbError::InvalidState(
                 "transaction requires at least one mutation".to_string(),
@@ -216,13 +251,29 @@ impl InMemoryTransactionLog {
     }
 
     fn insert_record(&mut self, record: TransactionRecord) -> Result<()> {
-        validate_transaction_record(&record)?;
+        self.insert_record_inner(record, false)
+    }
+
+    fn insert_replayed_record(&mut self, record: TransactionRecord) -> Result<()> {
+        self.insert_record_inner(record, true)
+    }
+
+    fn insert_record_inner(
+        &mut self,
+        record: TransactionRecord,
+        allow_legacy_object_paths: bool,
+    ) -> Result<()> {
+        validate_transaction_record(&record, allow_legacy_object_paths)?;
         if record.mutations.is_empty() {
             return Err(EhdbError::InvalidState(
                 "transaction requires at least one mutation".to_string(),
             ));
         }
-        if !self.transaction_ids.insert(record.transaction_id.clone()) {
+        // Validate everything before mutating anything (noetl/ehdb#426): a
+        // record refused for its sequence must not leave its id behind in
+        // `transaction_ids`, or a corrected retry of the same transaction would
+        // be refused as a duplicate.
+        if self.transaction_ids.contains(&record.transaction_id) {
             return Err(EhdbError::AlreadyExists(record.transaction_id.to_string()));
         }
 
@@ -236,17 +287,22 @@ impl InMemoryTransactionLog {
                 record.sequence.value()
             )));
         }
+        let next_sequence = record.sequence.try_next()?;
 
+        self.transaction_ids.insert(record.transaction_id.clone());
         self.records.insert(record.sequence, record.clone());
-        self.next_sequence = Some(record.sequence.next());
+        self.next_sequence = Some(next_sequence);
         Ok(())
     }
 }
 
-fn validate_transaction_record(record: &TransactionRecord) -> Result<()> {
+fn validate_transaction_record(
+    record: &TransactionRecord,
+    allow_legacy_object_paths: bool,
+) -> Result<()> {
     validate_transaction_id(&record.transaction_id)?;
     validate_tenant_namespace(&record.tenant, &record.namespace)?;
-    validate_mutations(&record.mutations)
+    validate_mutations(&record.mutations, allow_legacy_object_paths)
 }
 
 fn validate_transaction_id(transaction_id: &TransactionId) -> Result<()> {
@@ -258,24 +314,31 @@ fn validate_tenant_namespace(tenant: &TenantId, namespace: &NamespaceName) -> Re
     NamespaceName::new(namespace.as_str()).map(|_| ())
 }
 
-fn validate_mutations(mutations: &[Mutation]) -> Result<()> {
+fn validate_mutations(mutations: &[Mutation], allow_legacy_object_paths: bool) -> Result<()> {
     for mutation in mutations {
-        validate_mutation(mutation)?;
+        validate_mutation(mutation, allow_legacy_object_paths)?;
     }
     Ok(())
 }
 
-fn validate_mutation(mutation: &Mutation) -> Result<()> {
+fn validate_mutation(mutation: &Mutation, allow_legacy_object_paths: bool) -> Result<()> {
     match mutation {
-        Mutation::Catalog(mutation) => validate_catalog_mutation(mutation),
+        Mutation::Catalog(mutation) => {
+            validate_catalog_mutation(mutation, allow_legacy_object_paths)
+        }
         Mutation::Stream(mutation) => validate_stream_mutation(mutation),
         Mutation::Retrieval(mutation) => validate_retrieval_mutation(mutation),
-        Mutation::System(mutation) => validate_system_mutation(mutation),
-        Mutation::Storage(mutation) => validate_storage_mutation(mutation),
+        Mutation::System(mutation) => validate_system_mutation(mutation, allow_legacy_object_paths),
+        Mutation::Storage(mutation) => {
+            validate_storage_mutation(mutation, allow_legacy_object_paths)
+        }
     }
 }
 
-fn validate_catalog_mutation(mutation: &CatalogMutation) -> Result<()> {
+fn validate_catalog_mutation(
+    mutation: &CatalogMutation,
+    allow_legacy_object_paths: bool,
+) -> Result<()> {
     match mutation {
         CatalogMutation::CreateTable {
             table_id,
@@ -297,17 +360,22 @@ fn validate_catalog_mutation(mutation: &CatalogMutation) -> Result<()> {
                 SnapshotId::new(parent_snapshot.as_str()).map(|_| ())?;
             }
             for file in files {
-                validate_object_ref(file)?;
+                validate_object_ref(file, allow_legacy_object_paths)?;
             }
             Ok(())
         }
         CatalogMutation::GrantScan {
             table_id,
             principal,
+        }
+        | CatalogMutation::RevokeScan {
+            table_id,
+            principal,
         } => {
             TableId::new(table_id.as_str()).map(|_| ())?;
             PrincipalId::new(principal.as_str()).map(|_| ())
         }
+        CatalogMutation::DropTable { table_id } => TableId::new(table_id.as_str()).map(|_| ()),
     }
 }
 
@@ -370,7 +438,10 @@ fn validate_retrieval_mutation(mutation: &RetrievalMutation) -> Result<()> {
     }
 }
 
-fn validate_system_mutation(mutation: &SystemMutation) -> Result<()> {
+fn validate_system_mutation(
+    mutation: &SystemMutation,
+    allow_legacy_object_paths: bool,
+) -> Result<()> {
     match mutation {
         SystemMutation::PublishLibrary {
             path,
@@ -385,7 +456,7 @@ fn validate_system_mutation(mutation: &SystemMutation) -> Result<()> {
             SystemLibraryPath::new(path.as_str()).map(|_| ())?;
             SystemLibraryRevision::new(revision.value()).map(|_| ())?;
             ModuleDigest::new(digest.as_str()).map(|_| ())?;
-            ObjectPath::new(object_path.as_str()).map(|_| ())
+            validate_object_path(object_path, allow_legacy_object_paths)
         }
         SystemMutation::BindLibrary {
             path,
@@ -403,22 +474,35 @@ fn validate_system_mutation(mutation: &SystemMutation) -> Result<()> {
     }
 }
 
-fn validate_storage_mutation(mutation: &StorageMutation) -> Result<()> {
+fn validate_storage_mutation(
+    mutation: &StorageMutation,
+    allow_legacy_object_paths: bool,
+) -> Result<()> {
     match mutation {
-        StorageMutation::RegisterReplica { replica } => validate_object_replica(replica),
+        StorageMutation::RegisterReplica { replica } => {
+            validate_object_replica(replica, allow_legacy_object_paths)
+        }
     }
 }
 
-fn validate_object_ref(object: &ObjectRef) -> Result<()> {
-    ObjectPath::new(object.path.as_str()).map(|_| ())?;
+fn validate_object_ref(object: &ObjectRef, allow_legacy_object_paths: bool) -> Result<()> {
+    validate_object_path(&object.path, allow_legacy_object_paths)?;
     ObjectDigest::new(object.digest.as_str()).map(|_| ())?;
     validate_placement(&object.placement)
 }
 
-fn validate_object_replica(replica: &ObjectReplica) -> Result<()> {
-    ObjectPath::new(replica.path.as_str()).map(|_| ())?;
+fn validate_object_replica(replica: &ObjectReplica, allow_legacy_object_paths: bool) -> Result<()> {
+    validate_object_path(&replica.path, allow_legacy_object_paths)?;
     ObjectDigest::new(replica.digest.as_str()).map(|_| ())?;
     validate_placement(&replica.placement)
+}
+
+fn validate_object_path(path: &ObjectPath, allow_legacy_object_paths: bool) -> Result<()> {
+    if allow_legacy_object_paths {
+        path.validate_persisted()
+    } else {
+        ObjectPath::new(path.as_str()).map(|_| ())
+    }
 }
 
 fn validate_placement(placement: &ehdb_storage::ObjectPlacement) -> Result<()> {
@@ -472,7 +556,7 @@ impl LocalJsonlTransactionLog {
         let torn_tail_skipped = read.torn_tail_skipped;
         let repair = read.repair;
         for (_, record) in read.entries {
-            inner.insert_record(record)?;
+            inner.insert_replayed_record(record)?;
         }
 
         Ok(Self {
@@ -491,6 +575,9 @@ impl LocalJsonlTransactionLog {
 
     pub fn append(&mut self, request: CommitTransaction) -> Result<TransactionRecord> {
         let record = self.inner.build_record(request)?;
+        // `insert_record` also checks this, but the durable path must reject an
+        // exhausted sequence before the journal is changed.
+        record.sequence.try_next()?;
         self.append_record_to_disk(&record)?;
         self.inner.insert_record(record.clone())?;
         Ok(record)
@@ -540,9 +627,16 @@ impl LocalJsonlTransactionLog {
                 return Err(EhdbError::AlreadyExists(record.transaction_id.to_string()));
             }
             if let Some(previous) = records.last() {
-                record.sequence = previous.sequence.next();
+                record.sequence = previous.sequence.try_next()?;
             }
             records.push(record);
+        }
+
+        // Sequence exhaustion is an input error, not a write failure. Check
+        // every record, especially the batch tail whose successor is otherwise
+        // never computed while stamping the batch, before touching the file.
+        for record in &records {
+            record.sequence.try_next()?;
         }
 
         // Disk first, then the index — the same order the single-record path
@@ -905,6 +999,39 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn transaction_sequence_refuses_to_wrap() {
+        let last: TransactionSequence = serde_json::from_str("18446744073709551615").unwrap();
+        assert!(matches!(last.try_next(), Err(EhdbError::InvalidState(_))));
+        assert_eq!(TransactionSequence::first().try_next().unwrap().value(), 2);
+    }
+
+    #[test]
+    fn a_sequence_refusal_does_not_consume_the_transaction_id() {
+        let (tenant, namespace) = ids();
+        let mut log = InMemoryTransactionLog::default();
+        let mut record = log
+            .build_record(stream_transaction(
+                "tx-retry",
+                tenant.clone(),
+                namespace.clone(),
+                "events",
+                1,
+            ))
+            .unwrap();
+        let good_sequence = record.sequence;
+        record.sequence = good_sequence.next();
+        assert!(matches!(
+            log.insert_record(record.clone()),
+            Err(EhdbError::InvalidState(_))
+        ));
+        assert!(log.is_empty());
+
+        record.sequence = good_sequence;
+        log.insert_record(record).unwrap();
+        assert_eq!(log.len(), 1);
+    }
+
     fn ids() -> (TenantId, NamespaceName) {
         (
             TenantId::new("tenant-a").unwrap(),
@@ -1227,6 +1354,53 @@ mod tests {
     }
 
     #[test]
+    fn records_catalog_drop_and_scan_revoke_mutations() {
+        let (tenant, namespace) = ids();
+        let mut log = InMemoryTransactionLog::default();
+
+        let record = log
+            .append(CommitTransaction {
+                transaction_id: TransactionId::new("txn-catalog-remove-0001").unwrap(),
+                tenant,
+                namespace,
+                mutations: vec![
+                    Mutation::Catalog(CatalogMutation::RevokeScan {
+                        table_id: TableId::new("tenant-a_system_executions").unwrap(),
+                        principal: PrincipalId::new("worker-system").unwrap(),
+                    }),
+                    Mutation::Catalog(CatalogMutation::DropTable {
+                        table_id: TableId::new("tenant-a_system_executions").unwrap(),
+                    }),
+                ],
+            })
+            .unwrap();
+
+        assert_eq!(log.replay(None), vec![record]);
+    }
+
+    #[test]
+    fn catalog_mutation_additions_preserve_legacy_json_shape() {
+        let legacy = serde_json::json!({
+            "sequence": 1,
+            "transaction_id": "txn-grant-scan-0001",
+            "tenant": "tenant-a",
+            "namespace": "system",
+            "mutations": [{
+                "Catalog": {
+                    "GrantScan": {
+                        "table_id": "tenant-a_system_executions",
+                        "principal": "worker-system"
+                    }
+                }
+            }]
+        });
+
+        let record: TransactionRecord = serde_json::from_value(legacy.clone()).unwrap();
+
+        assert_eq!(serde_json::to_value(record).unwrap(), legacy);
+    }
+
+    #[test]
     fn replay_after_latest_sequence_returns_empty() {
         let (tenant, namespace) = ids();
         let mut log = InMemoryTransactionLog::default();
@@ -1287,6 +1461,58 @@ mod tests {
             .unwrap();
         assert_eq!(third.sequence.value(), 3);
         assert_eq!(reopened.replay(Some(second.sequence)), vec![third]);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn local_jsonl_log_replays_legacy_object_paths() {
+        let path = temp_log_path("legacy-object-path");
+        let mut record = storage_record_json();
+        record["mutations"][0]["Storage"]["RegisterReplica"]["replica"]["path"] =
+            serde_json::json!("tenant-a/system/table/");
+        write_raw_records(&path, &[record]);
+
+        let reopened = LocalJsonlTransactionLog::open(&path).unwrap();
+
+        assert_eq!(reopened.len(), 1);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn local_jsonl_append_rejects_exhaustion_without_changing_the_journal() {
+        let path = temp_log_path("sequence-exhaustion");
+        let (tenant, namespace) = ids();
+        let mut log = LocalJsonlTransactionLog::open(&path).unwrap();
+        let persisted = log
+            .append(stream_transaction(
+                "txn-persisted",
+                tenant.clone(),
+                namespace.clone(),
+                "execution-events",
+                1,
+            ))
+            .unwrap();
+        let journal_before = fs::read(&path).unwrap();
+        log.inner.next_sequence = Some(TransactionSequence(u64::MAX));
+
+        let error = log
+            .append(stream_transaction(
+                "txn-exhausted",
+                tenant,
+                namespace,
+                "execution-events",
+                2,
+            ))
+            .unwrap_err();
+
+        assert!(matches!(error, EhdbError::InvalidState(_)));
+        assert_eq!(fs::read(&path).unwrap(), journal_before);
+        drop(log);
+
+        let reopened = LocalJsonlTransactionLog::open(&path).unwrap();
+        assert_eq!(reopened.replay(None), vec![persisted]);
 
         fs::remove_file(path).unwrap();
     }
@@ -1574,6 +1800,28 @@ mod append_batch_tests {
             "a refused batch must leave the file untouched"
         );
         assert_eq!(log.replay(None).len(), 0, "index must hold nothing either");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn exhausted_batch_tail_is_rejected_without_changing_the_journal() {
+        let p = tmp("sequence-exhaustion");
+        let mut log = LocalJsonlTransactionLog::open(&p).unwrap();
+        let persisted = log.append(req("persisted")).unwrap();
+        let journal_before = std::fs::read(&p).unwrap();
+        log.inner.next_sequence = Some(TransactionSequence(u64::MAX - 1));
+
+        let error = log
+            .append_batch(vec![req("penultimate"), req("exhausted-tail")])
+            .unwrap_err();
+
+        assert!(matches!(error, EhdbError::InvalidState(_)));
+        assert_eq!(std::fs::read(&p).unwrap(), journal_before);
+        drop(log);
+
+        let reopened = LocalJsonlTransactionLog::open(&p).unwrap();
+        assert_eq!(reopened.replay(None), vec![persisted]);
+
         let _ = std::fs::remove_file(&p);
     }
 }

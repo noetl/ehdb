@@ -126,6 +126,14 @@ it needs `actions: write`.
 The result is attached to the GitHub Release as `build-manifest.txt`, carrying the tag, the
 commit, the `FORMAT_VERSION`, the rustc version, and the two pin lines a consumer needs.
 
+## Journal compatibility is not covered by `FORMAT_VERSION`
+
+`FORMAT_VERSION` guards the `ehdb-l0` on-disk format. The catalog transaction journal is
+compatible by a different rule: new `CatalogMutation` variants are readable by newer
+binaries only. A release that adds one (as `DropTable` / `RevokeScan` did, noetl/ehdb#456)
+has **no downgrade path once the new record is written**. Call that out in the release
+notes and point operators at [catalog-upgrade.md](catalog-upgrade.md).
+
 ## Related
 
 - `agents/rules/release-versioning.md` in noetl/ai-meta — the fleet-wide rule, including the
