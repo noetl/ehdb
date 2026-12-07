@@ -56,13 +56,28 @@ Installing the new binary writes nothing new. The point of no return is the firs
   committed since the backup**, not just the drops and revokes. Treat this as disaster
   recovery, not as a rollback procedure.
 
-To check whether a journal has crossed the line, search it for the variant names:
+To check whether a journal has crossed the line, look for a `DropTable` or `RevokeScan`
+**mutation key**, not just the words: a table or principal name may legitimately contain
+them. Mutations are externally tagged, so the key is always followed by `:` and an
+object. A quick check (serde_json writes compact JSON, so no whitespace around `:`):
 
 ```bash
-grep -c -E '"(DropTable|RevokeScan)"' <journal-file>
+grep -c -E '"(DropTable|RevokeScan)":\{' <journal-file>
 ```
 
-A non-zero count means the store can no longer be downgraded.
+The exact check parses each journal line (one `TransactionRecord` per line) and looks
+only at catalog mutation tags, `.mutations[].Catalog`:
+
+```bash
+jq '[.mutations[]?.Catalog? | objects | keys[] | select(. == "DropTable" or . == "RevokeScan")] | length' \
+  <journal-file> | awk '{ n += $1 } END { print n + 0 }'
+```
+
+A non-zero count from the `jq` check means the store can no longer be downgraded; zero
+means no such record exists. The `grep` check is a fast pre-filter: zero is conclusive,
+but a hit can in principle be a false positive (a string value containing the literal
+text `"DropTable":{`, which no name EHDB validates can contain, but free-form payloads
+might), so confirm a hit with `jq`.
 
 ## Stricter object paths
 
@@ -70,8 +85,11 @@ A non-zero count means the store can no longer be downgraded.
 
 - **Strict**, for everything new: `ObjectPath::new`, live journal appends, catalog
   snapshot-commit checks and every `LocalObjectStore` read and write. A path must be
-  relative, non-empty, use only `[A-Za-z0-9/_.-]`, and have no empty (`a//b`), `.` or
-  `..` segment and no trailing `/`. Snapshot files must sit below
+  relative, non-empty, use only `[A-Za-z0-9/_.-]`, contain no `..` anywhere (not even
+  inside a segment, such as `part..arrow`), and have no empty (`a//b`) or `.` segment and
+  no trailing `/`. Snapshot file names passed to `table_snapshot_object_path` follow the
+  same `..` rule. The strict rule is a subset of the pre-#456 rule, so an older binary
+  can replay every path this version writes. Snapshot files must sit below
   `<tenant>/<namespace>/tables/<table_id>/`. This is compared segment by segment, so
   `.../tables/<id>/../../escape` is refused.
 - **Persisted**, for decoding (JSON `Deserialize`, journal replay): the strict rule, or
@@ -95,8 +113,10 @@ snapshot from colliding with those objects:
 - A live snapshot commit (and `LocalArrowIpcTableStore::write_batch`, before it writes
   any object) refuses a snapshot id already used by **any incarnation** of that table id,
   dropped ones included, with `AlreadyExists`.
-- `InMemoryCatalog::mint_snapshot_id` returns the first unused `snapshot-NNNN` for a table
-  id, and `is_snapshot_id_used` checks a caller-chosen id.
+- `InMemoryCatalog::mint_snapshot_id` probes upward from `snapshot-0001` and returns the
+  first `snapshot-NNNN` not used by any incarnation (live or dropped) of the table id, so
+  it fills gaps left by caller-chosen ids. `is_snapshot_id_used` checks a caller-chosen
+  id.
 - Replay does not apply this check, and recorded object paths are read exactly as
   written, so existing snapshots are unaffected.
 

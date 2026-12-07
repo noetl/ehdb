@@ -391,8 +391,8 @@ impl InMemoryCatalog {
         self.snapshots.contains_key(&key) || self.retired_snapshots.contains(&key)
     }
 
-    /// The first `snapshot-NNNN` id never used by any incarnation of
-    /// `table_id`.
+    /// The first `snapshot-NNNN` id, probing upward from `snapshot-0001`,
+    /// never used by any incarnation of `table_id` (live or dropped).
     ///
     /// Deterministic (a function of catalog state, which is a function of the
     /// journal), so it is stable in tests and identical on every replica.
@@ -402,20 +402,9 @@ impl InMemoryCatalog {
         namespace: &NamespaceName,
         table_id: &TableId,
     ) -> Result<SnapshotId> {
-        let table = TableIdentity {
-            tenant: tenant.clone(),
-            namespace: namespace.clone(),
-            id: table_id.clone(),
-        };
-        let used = self
-            .snapshots
-            .keys()
-            .chain(self.retired_snapshots.iter())
-            .filter(|key| key.table == table)
-            .count();
-        // At most `used` candidates are taken, so this ends within
+        // Only finitely many ids are used, so the probe ends within
         // `used + 1` iterations.
-        let mut n = used + 1;
+        let mut n: u64 = 1;
         loop {
             let candidate = SnapshotId::new(format!("snapshot-{n:04}"))?;
             if !self.is_snapshot_id_used(tenant, namespace, table_id, &candidate) {
@@ -974,19 +963,43 @@ mod tests {
         );
     }
 
+    /// `mint_snapshot_id` probes from `snapshot-0001` for the first id not
+    /// used by any incarnation, so it fills gaps left by caller-chosen ids
+    /// and skips ids used by live and dropped incarnations alike.
     #[test]
-    fn mint_snapshot_id_skips_caller_chosen_ids() {
+    fn mint_snapshot_id_returns_the_first_unused_id() {
         let mut catalog = InMemoryCatalog::default();
         let table = catalog.create_table(create_table_request()).unwrap();
+        let (tenant, namespace) = (table.tenant.clone(), table.namespace.clone());
+        let mint = |catalog: &InMemoryCatalog| {
+            catalog
+                .mint_snapshot_id(&tenant, &namespace, &table.id)
+                .unwrap()
+                .as_str()
+                .to_string()
+        };
+        assert_eq!(mint(&catalog), "snapshot-0001");
+
         catalog
             .commit_snapshot(commit_snapshot_request(table.id.clone(), "snapshot-0002"))
             .unwrap();
+        assert_eq!(mint(&catalog), "snapshot-0001");
 
-        let minted = catalog
-            .mint_snapshot_id(&table.tenant, &table.namespace, &table.id)
+        let mut fill_gap = commit_snapshot_request(table.id.clone(), "snapshot-0001");
+        fill_gap.parent_snapshot = Some(SnapshotId::new("snapshot-0002").unwrap());
+        catalog.commit_snapshot(fill_gap).unwrap();
+        assert_eq!(mint(&catalog), "snapshot-0003");
+
+        // Dropped incarnation: 0001 and 0002 are retired, not free.
+        catalog
+            .drop_table(drop_table_request(table.id.clone()))
             .unwrap();
-
-        assert_eq!(minted.as_str(), "snapshot-0003");
+        catalog.create_table(create_table_request()).unwrap();
+        assert_eq!(mint(&catalog), "snapshot-0003");
+        catalog
+            .commit_snapshot(commit_snapshot_request(table.id.clone(), "snapshot-0004"))
+            .unwrap();
+        assert_eq!(mint(&catalog), "snapshot-0003");
     }
 
     /// Replay never refuses history: a journal that already reused an id after
