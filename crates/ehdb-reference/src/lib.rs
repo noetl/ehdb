@@ -2232,14 +2232,18 @@ impl ReferenceDatabase {
                 checksum,
             } => self
                 .retrieval
-                .register_chunk(RegisterChunk {
-                    id: chunk_id.clone(),
-                    document_id: document_id.clone(),
-                    ordinal: *ordinal,
-                    text: text.clone(),
-                    checksum: checksum.clone(),
-                    transaction_id: record.transaction_id.clone(),
-                })
+                .register_chunk_in(
+                    &record.tenant,
+                    &record.namespace,
+                    RegisterChunk {
+                        id: chunk_id.clone(),
+                        document_id: document_id.clone(),
+                        ordinal: *ordinal,
+                        text: text.clone(),
+                        checksum: checksum.clone(),
+                        transaction_id: record.transaction_id.clone(),
+                    },
+                )
                 .map(|_| ()),
             RetrievalMutation::RegisterEmbedding {
                 chunk_id,
@@ -2248,13 +2252,17 @@ impl ReferenceDatabase {
                 vector,
             } => self
                 .retrieval
-                .register_embedding(RegisterEmbedding {
-                    chunk_id: chunk_id.clone(),
-                    model_id: model_id.clone(),
-                    dimensions: *dimensions,
-                    vector: vector.clone(),
-                    transaction_id: record.transaction_id.clone(),
-                })
+                .register_embedding_in(
+                    &record.tenant,
+                    &record.namespace,
+                    RegisterEmbedding {
+                        chunk_id: chunk_id.clone(),
+                        model_id: model_id.clone(),
+                        dimensions: *dimensions,
+                        vector: vector.clone(),
+                        transaction_id: record.transaction_id.clone(),
+                    },
+                )
                 .map(|_| ()),
         }
     }
@@ -2583,6 +2591,7 @@ mod tests {
         PrincipalId, SnapshotId, StreamName, TableId, TableName, TableSchema, TenantId,
         TransactionId,
     };
+    use ehdb_retrieval::{HybridSearch, VectorSearch};
     use ehdb_storage::{
         plan_replication, CloudProvider, DataGravityShard, GeoLocation, ImmutableObjectStore,
         LocalObjectStore, ObjectDigest, ObjectPath, ObjectPlacement, ObjectRef, ObjectReplica,
@@ -2899,6 +2908,240 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(reopened.state().catalog.snapshot_count(), 2);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn retrieval_replay_keeps_same_document_id_tenants_isolated_after_reopen() {
+        let path = temp_log_path("retrieval-scope-reopen");
+        let namespace = NamespaceName::new("knowledge").unwrap();
+        let tenant_a = TenantId::new("tenant-a").unwrap();
+        let tenant_b = TenantId::new("tenant-b").unwrap();
+        let document = DocumentId::new("shared-document").unwrap();
+        let model = EmbeddingModelId::new("embedding-model").unwrap();
+        let chunk_a = ChunkId::new("tenant-a-chunk").unwrap();
+        let chunk_b = ChunkId::new("tenant-b-chunk").unwrap();
+        let mut runtime = LocalReferenceRuntime::open(&path).unwrap();
+
+        for (tenant, transaction, chunk, text, vector) in [
+            (
+                tenant_a.clone(),
+                "txn-tenant-a",
+                chunk_a.clone(),
+                "alpha tenant context",
+                vec![1.0, 0.0],
+            ),
+            (
+                tenant_b.clone(),
+                "txn-tenant-b",
+                chunk_b.clone(),
+                "beta tenant context",
+                vec![0.0, 1.0],
+            ),
+        ] {
+            runtime
+                .append(CommitTransaction {
+                    transaction_id: TransactionId::new(transaction).unwrap(),
+                    tenant,
+                    namespace: namespace.clone(),
+                    mutations: vec![
+                        Mutation::Retrieval(RetrievalMutation::RegisterDocument {
+                            document_id: document.clone(),
+                            source_uri: format!("artifact://{transaction}/source.md"),
+                            content_type: "text/markdown".to_string(),
+                        }),
+                        Mutation::Retrieval(RetrievalMutation::RegisterChunk {
+                            document_id: document.clone(),
+                            chunk_id: chunk.clone(),
+                            ordinal: 0,
+                            text: text.to_string(),
+                            checksum: format!("checksum-{transaction}"),
+                        }),
+                        Mutation::Retrieval(RetrievalMutation::RegisterEmbedding {
+                            chunk_id: chunk,
+                            model_id: model.clone(),
+                            dimensions: 2,
+                            vector,
+                        }),
+                    ],
+                })
+                .unwrap();
+        }
+        drop(runtime);
+
+        let reopened = LocalReferenceRuntime::open(&path).unwrap();
+        let retrieval = &reopened.state().retrieval;
+
+        let tenant_a_text = retrieval
+            .search_text(TextSearch {
+                tenant: tenant_a.clone(),
+                namespace: namespace.clone(),
+                query: "tenant context".to_string(),
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(tenant_a_text.len(), 1);
+        assert_eq!(tenant_a_text[0].chunk.id, chunk_a);
+        assert!(retrieval
+            .search_text(TextSearch {
+                tenant: tenant_a.clone(),
+                namespace: namespace.clone(),
+                query: "beta".to_string(),
+                limit: 10,
+            })
+            .unwrap()
+            .is_empty());
+
+        let tenant_b_text = retrieval
+            .search_text(TextSearch {
+                tenant: tenant_b.clone(),
+                namespace: namespace.clone(),
+                query: "tenant context".to_string(),
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(tenant_b_text.len(), 1);
+        assert_eq!(tenant_b_text[0].chunk.id, chunk_b);
+        assert!(retrieval
+            .search_text(TextSearch {
+                tenant: tenant_b.clone(),
+                namespace: namespace.clone(),
+                query: "alpha".to_string(),
+                limit: 10,
+            })
+            .unwrap()
+            .is_empty());
+
+        let tenant_a_vector = retrieval
+            .search_similar(VectorSearch {
+                tenant: tenant_a.clone(),
+                namespace: namespace.clone(),
+                model_id: model.clone(),
+                query: vec![0.0, 1.0],
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(tenant_a_vector.len(), 1);
+        assert_eq!(tenant_a_vector[0].chunk.id, chunk_a);
+
+        let tenant_b_vector = retrieval
+            .search_similar(VectorSearch {
+                tenant: tenant_b.clone(),
+                namespace: namespace.clone(),
+                model_id: model.clone(),
+                query: vec![1.0, 0.0],
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(tenant_b_vector.len(), 1);
+        assert_eq!(tenant_b_vector[0].chunk.id, chunk_b);
+
+        let tenant_a_hybrid = retrieval
+            .search_hybrid(HybridSearch {
+                tenant: tenant_a,
+                namespace: namespace.clone(),
+                model_id: model.clone(),
+                query: vec![1.0, 0.0],
+                text_query: "tenant context".to_string(),
+                limit: 10,
+                vector_weight: 1.0,
+                text_weight: 1.0,
+            })
+            .unwrap();
+        assert_eq!(tenant_a_hybrid.len(), 1);
+        assert_eq!(tenant_a_hybrid[0].chunk.id, chunk_a);
+
+        let tenant_b_hybrid = retrieval
+            .search_hybrid(HybridSearch {
+                tenant: tenant_b,
+                namespace,
+                model_id: model,
+                query: vec![0.0, 1.0],
+                text_query: "tenant context".to_string(),
+                limit: 10,
+                vector_weight: 1.0,
+                text_weight: 1.0,
+            })
+            .unwrap();
+        assert_eq!(tenant_b_hybrid.len(), 1);
+        assert_eq!(tenant_b_hybrid[0].chunk.id, chunk_b);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    /// noetl/ehdb#426: a transaction in one tenant cannot attach a chunk to, or
+    /// embed against, another tenant's document or chunk. The refused commit
+    /// leaves both the log and the replayed state untouched.
+    #[test]
+    fn retrieval_append_refuses_cross_tenant_chunk_and_embedding() {
+        let path = temp_log_path("retrieval-cross-tenant-append");
+        let namespace = NamespaceName::new("knowledge").unwrap();
+        let tenant_a = TenantId::new("tenant-a").unwrap();
+        let tenant_b = TenantId::new("tenant-b").unwrap();
+        let document = DocumentId::new("tenant-a-document").unwrap();
+        let model = EmbeddingModelId::new("embedding-model").unwrap();
+        let chunk_a = ChunkId::new("tenant-a-chunk").unwrap();
+        let mut runtime = LocalReferenceRuntime::open(&path).unwrap();
+
+        runtime
+            .append(CommitTransaction {
+                transaction_id: TransactionId::new("txn-tenant-a").unwrap(),
+                tenant: tenant_a,
+                namespace: namespace.clone(),
+                mutations: vec![
+                    Mutation::Retrieval(RetrievalMutation::RegisterDocument {
+                        document_id: document.clone(),
+                        source_uri: "artifact://tenant-a/source.md".to_string(),
+                        content_type: "text/markdown".to_string(),
+                    }),
+                    Mutation::Retrieval(RetrievalMutation::RegisterChunk {
+                        document_id: document.clone(),
+                        chunk_id: chunk_a.clone(),
+                        ordinal: 0,
+                        text: "alpha tenant context".to_string(),
+                        checksum: "checksum-a".to_string(),
+                    }),
+                ],
+            })
+            .unwrap();
+
+        let chunk_error = runtime
+            .append(CommitTransaction {
+                transaction_id: TransactionId::new("txn-tenant-b-chunk").unwrap(),
+                tenant: tenant_b.clone(),
+                namespace: namespace.clone(),
+                mutations: vec![Mutation::Retrieval(RetrievalMutation::RegisterChunk {
+                    document_id: document,
+                    chunk_id: ChunkId::new("tenant-b-chunk").unwrap(),
+                    ordinal: 0,
+                    text: "beta injected context".to_string(),
+                    checksum: "checksum-b".to_string(),
+                })],
+            })
+            .unwrap_err();
+        assert!(matches!(chunk_error, EhdbError::NotFound(_)));
+
+        let embedding_error = runtime
+            .append(CommitTransaction {
+                transaction_id: TransactionId::new("txn-tenant-b-embedding").unwrap(),
+                tenant: tenant_b,
+                namespace: namespace.clone(),
+                mutations: vec![Mutation::Retrieval(RetrievalMutation::RegisterEmbedding {
+                    chunk_id: chunk_a,
+                    model_id: model,
+                    dimensions: 2,
+                    vector: vec![1.0, 0.0],
+                })],
+            })
+            .unwrap_err();
+        assert!(matches!(embedding_error, EhdbError::NotFound(_)));
+        drop(runtime);
+
+        let reopened = LocalReferenceRuntime::open(&path).unwrap();
+        assert_eq!(reopened.replay().len(), 1);
+        assert_eq!(reopened.state().retrieval.chunk_count(), 1);
+        assert_eq!(reopened.state().retrieval.embedding_count(), 0);
 
         fs::remove_file(path).unwrap();
     }

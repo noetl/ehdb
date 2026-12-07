@@ -27,7 +27,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -384,6 +384,21 @@ struct UploadJob {
     sealed_at: Option<Instant>,
 }
 
+/// Lock the in-RAM manifest without propagating an earlier thread's panic.
+///
+/// The guarded value contains only owned Rust data, and code under this lock
+/// neither calls user code nor performs substrate I/O. Its collection
+/// operations preserve a structurally valid `Manifest` if unwinding occurs;
+/// publication uses a cloned durable view after the mutation. The poison bit
+/// therefore cannot identify a catalog that is unsafe to inspect or continue
+/// updating, and turning it into a second panic would only cascade the original
+/// failure through every later engine call.
+fn lock_manifest(manifest: &Mutex<Manifest>) -> MutexGuard<'_, Manifest> {
+    manifest
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The generic L0 storage engine for one [`Dataset`] `D` (single writer per
 /// partition — the caller is the shard owner, matching #254's single-writer
 /// assumption). Parts / catalog / merge / replication are all `D`-agnostic; `D`
@@ -649,7 +664,7 @@ impl<D: Dataset> L0Engine<D> {
             .local_root
             .join(format!("parts/{}", self.config.dataset));
         let (coverage_floor, mut taken) = {
-            let m = self.manifest.lock().unwrap();
+            let m = lock_manifest(&self.manifest);
             let ranges: Vec<(u32, u64, u64)> = m
                 .parts
                 .iter()
@@ -729,7 +744,7 @@ impl<D: Dataset> L0Engine<D> {
         collect_eslog_files(&parts_root, &mut files)?;
         files.sort();
         let (coverage, known) = {
-            let m = self.manifest.lock().unwrap();
+            let m = lock_manifest(&self.manifest);
             let known: std::collections::HashSet<String> =
                 m.parts.iter().map(|p| p.part_id.clone()).collect();
             (Coverage::of(&m), known)
@@ -947,7 +962,8 @@ impl<D: Dataset> L0Engine<D> {
                     };
                     let bytes = match read_result {
                         Ok(b) => b,
-                        Err(_) => {
+                        Err(err) => {
+                            metrics.record_uploader_error(err.to_string());
                             decrement(&outstanding);
                             continue;
                         }
@@ -966,7 +982,7 @@ impl<D: Dataset> L0Engine<D> {
                     // durable view — under the lock; the substrate writes happen
                     // OUTSIDE the lock so a slow store never blocks appends/reads.
                     let durable = {
-                        let mut m = manifest.lock().unwrap();
+                        let mut m = lock_manifest(&manifest);
                         if let Some(p) = m.parts.iter_mut().find(|p| p.part_id == job.part_id) {
                             p.replicas = locations.clone();
                         }
@@ -1340,7 +1356,7 @@ impl<D: Dataset> L0Engine<D> {
         let record_count = sealed.meta.record_count;
 
         {
-            let mut m = self.manifest.lock().unwrap();
+            let mut m = lock_manifest(&self.manifest);
             m.push_part(sealed.meta);
         }
         self.metrics.incr_seals();
@@ -1398,7 +1414,7 @@ impl<D: Dataset> L0Engine<D> {
             return Ok(0);
         }
         let jobs: Vec<UploadJob> = {
-            let m = self.manifest.lock().unwrap_or_else(|e| e.into_inner());
+            let m = lock_manifest(&self.manifest);
             m.parts
                 .iter()
                 .filter(|p| p.replica_count() < want)
@@ -1665,7 +1681,7 @@ impl<D: Dataset> L0Engine<D> {
     ///
     /// No I/O: reads the in-RAM manifest only, so it is safe under the lock.
     pub fn contiguous_durable_watermarks(&self) -> Vec<(u32, u64)> {
-        let m = self.manifest.lock().unwrap_or_else(|e| e.into_inner());
+        let m = lock_manifest(&self.manifest);
         let mut by_shard: std::collections::BTreeMap<u32, Vec<&crate::catalog::PartMeta>> =
             std::collections::BTreeMap::new();
         for p in &m.parts {
@@ -1784,7 +1800,7 @@ impl<D: Dataset> L0Engine<D> {
         let mut count = 0;
         loop {
             let plan = {
-                let m = self.manifest.lock().unwrap();
+                let m = lock_manifest(&self.manifest);
                 plan_next_merge(&m, &self.config.merge_policy)
             };
             let Some(plan) = plan else { break };
@@ -1798,7 +1814,7 @@ impl<D: Dataset> L0Engine<D> {
     fn merge_once(&mut self, plan: MergePlan) -> Result<()> {
         // Snapshot the source part metas (clone) so we drop the lock before I/O.
         let sources: Vec<PartMeta> = {
-            let m = self.manifest.lock().unwrap();
+            let m = lock_manifest(&self.manifest);
             plan.source_ids
                 .iter()
                 .filter_map(|id| m.parts.iter().find(|p| &p.part_id == id).cloned())
@@ -1864,7 +1880,7 @@ impl<D: Dataset> L0Engine<D> {
 
         // Atomic manifest swap: remove the sources, add the merged part (durable).
         let durable = {
-            let mut m = self.manifest.lock().unwrap();
+            let mut m = lock_manifest(&self.manifest);
             let source_set: std::collections::HashSet<&String> = plan.source_ids.iter().collect();
             m.parts.retain(|p| !source_set.contains(&p.part_id));
             let mut merged = sealed.meta.clone();
@@ -1969,7 +1985,7 @@ impl<D: Dataset> L0Engine<D> {
 
     pub fn reclaim_orphans(&mut self) -> Result<usize> {
         let (referenced_objects, referenced_locals, coverage) = {
-            let m = self.manifest.lock().unwrap();
+            let m = lock_manifest(&self.manifest);
             // Every substrate key referenced by any part's replica list — a
             // part may have N replicas (same key on different substrates), all of
             // which must be kept.
@@ -2045,7 +2061,7 @@ impl<D: Dataset> L0Engine<D> {
     /// error. Returns the number of parts dropped.
     pub fn apply_retention(&mut self, keep_from_sequence: u64) -> Result<usize> {
         let plan = {
-            let m = self.manifest.lock().unwrap();
+            let m = lock_manifest(&self.manifest);
             crate::retention::plan_retention(&m, keep_from_sequence)
         };
         if plan.is_empty() {
@@ -2054,7 +2070,7 @@ impl<D: Dataset> L0Engine<D> {
 
         // Manifest swap: drop the parts, advance the floor.
         let durable = {
-            let mut m = self.manifest.lock().unwrap();
+            let mut m = lock_manifest(&self.manifest);
             let drop_set: std::collections::HashSet<&String> = plan.drop_ids.iter().collect();
             m.parts.retain(|p| !drop_set.contains(&p.part_id));
             if plan.reclaimed_through > m.reclaimed_through {
@@ -2083,7 +2099,7 @@ impl<D: Dataset> L0Engine<D> {
     /// dropping whole parts below that window.
     pub fn apply_retention_keep_last(&mut self, keep_last_records: u64) -> Result<usize> {
         let keep_from = {
-            let m = self.manifest.lock().unwrap();
+            let m = lock_manifest(&self.manifest);
             m.max_sequence()
                 .saturating_sub(keep_last_records)
                 .saturating_add(1)
@@ -2094,7 +2110,7 @@ impl<D: Dataset> L0Engine<D> {
     /// The retention floor — the highest sort-key value dropped by retention
     /// (`0` if nothing reclaimed). Reads below it find nothing.
     pub fn reclaimed_through(&self) -> u64 {
-        self.manifest.lock().unwrap().reclaimed_through
+        lock_manifest(&self.manifest).reclaimed_through
     }
 
     /// Read a whole part's bytes — local hot tier if resident, else across the
@@ -2168,7 +2184,7 @@ impl<D: Dataset> L0Engine<D> {
         let mut out: Vec<D::Record> = Vec::new();
 
         let (candidate_parts, pruned_count, bloom_pruned_count) = {
-            let m = self.manifest.lock().unwrap();
+            let m = lock_manifest(&self.manifest);
             let total_parts = m.parts.len();
             // Step 1: partition/MinMax prune. Clone the matched PartMeta so we
             // drop the manifest lock before any (possibly slow) substrate read.
@@ -2306,7 +2322,7 @@ impl<D: Dataset> L0Engine<D> {
         let mut out: Vec<D::Record> = Vec::new();
 
         let candidate_parts: Vec<_> = {
-            let m = self.manifest.lock().unwrap();
+            let m = lock_manifest(&self.manifest);
             // Clone the matched PartMeta so the manifest lock drops before any
             // (possibly slow) substrate read.
             m.prune(shard, after_seq).into_iter().cloned().collect()
@@ -2436,7 +2452,7 @@ impl<D: Dataset> L0Engine<D> {
     pub fn replay_all(&self) -> Result<Vec<D::Record>> {
         let mut out: Vec<D::Record> = Vec::new();
         let parts: Vec<_> = {
-            let m = self.manifest.lock().unwrap();
+            let m = lock_manifest(&self.manifest);
             let mut ps: Vec<_> = m.parts.to_vec();
             ps.sort_by_key(|p| (p.partition, p.min_sequence));
             ps
@@ -2481,7 +2497,7 @@ impl<D: Dataset> L0Engine<D> {
     pub fn refresh_state_gauges(&self) {
         let want_replicas = self.replicas.len();
         let (parts, local_only, under) = {
-            let m = self.manifest.lock().unwrap_or_else(|e| e.into_inner());
+            let m = lock_manifest(&self.manifest);
             let mut local_only = 0u64;
             let mut under = 0u64;
             for part in &m.parts {
@@ -2502,7 +2518,7 @@ impl<D: Dataset> L0Engine<D> {
     }
 
     pub fn manifest_snapshot(&self) -> Manifest {
-        self.manifest.lock().unwrap().clone()
+        lock_manifest(&self.manifest).clone()
     }
 }
 
@@ -3005,8 +3021,15 @@ fn write_manifest_to_all(
     manifest_retain: usize,
     metrics: &L0Metrics,
 ) {
-    let Ok(ser) = serde_json::to_vec(durable) else {
-        return;
+    let ser = match serde_json::to_vec(durable) {
+        Ok(ser) => ser,
+        Err(err) => {
+            metrics.record_manifest_write_error(format!(
+                "serialize manifest version {}: {err}",
+                durable.version
+            ));
+            return;
+        }
     };
     // Poison-tolerant: the guarded value is a plain integer, always valid.
     let mut high_water = published.lock().unwrap_or_else(|p| p.into_inner());
@@ -3015,12 +3038,24 @@ fn write_manifest_to_all(
     }
     *high_water = durable.version;
     for target in replicas {
-        let _ = target
+        if let Err(err) = target
             .substrate
-            .put_overwrite(&manifest_latest_key(dataset), &ser);
-        let _ = target
+            .put_overwrite(&manifest_latest_key(dataset), &ser)
+        {
+            metrics.record_manifest_write_error(format!(
+                "write manifest LATEST to replica {}: {err}",
+                target.id
+            ));
+        }
+        if let Err(err) = target
             .substrate
-            .put_if_absent(&manifest_version_key(dataset, durable.version), &ser);
+            .put_if_absent(&manifest_version_key(dataset, durable.version), &ser)
+        {
+            metrics.record_manifest_write_error(format!(
+                "write manifest version {} to replica {}: {err}",
+                durable.version, target.id
+            ));
+        }
     }
     drop(high_water);
     prune_manifest_versions(replicas, dataset, durable.version, manifest_retain, metrics);
@@ -3260,11 +3295,11 @@ mod manifest_publication_tests {
     use super::*;
     use crate::substrate::LocalFsSubstrate;
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     const DS: &str = "d1_event_log";
 
     fn dir(tag: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
@@ -3288,6 +3323,152 @@ mod manifest_publication_tests {
     fn publish(replicas: &[ReplicaTarget], published: &Mutex<u64>, version: u64) {
         let metrics = L0Metrics::new();
         write_manifest_to_all(replicas, published, DS, &manifest(version), 64, &metrics);
+    }
+
+    struct InjectedFailures {
+        inner: LocalFsSubstrate,
+        fail_part_reads: AtomicBool,
+        fail_manifest_writes: AtomicBool,
+    }
+
+    impl InjectedFailures {
+        fn new(root: &Path) -> Self {
+            Self {
+                inner: LocalFsSubstrate::new(root).unwrap(),
+                fail_part_reads: AtomicBool::new(false),
+                fail_manifest_writes: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl DurableSubstrate for InjectedFailures {
+        fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<bool> {
+            if self.fail_manifest_writes.load(Ordering::SeqCst) && key.starts_with("manifest/") {
+                return Err(EhdbError::Storage(
+                    "injected manifest snapshot write failure".into(),
+                ));
+            }
+            self.inner.put_if_absent(key, bytes)
+        }
+
+        fn put_overwrite(&self, key: &str, bytes: &[u8]) -> Result<()> {
+            if self.fail_manifest_writes.load(Ordering::SeqCst) && key.starts_with("manifest/") {
+                return Err(EhdbError::Storage(
+                    "injected manifest pointer write failure".into(),
+                ));
+            }
+            self.inner.put_overwrite(key, bytes)
+        }
+
+        fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, offset, len)
+        }
+
+        fn get_all(&self, key: &str) -> Result<Vec<u8>> {
+            if self.fail_part_reads.load(Ordering::SeqCst) && key.starts_with("parts/") {
+                return Err(EhdbError::Storage(
+                    "injected uploader source read failure".into(),
+                ));
+            }
+            self.inner.get_all(key)
+        }
+
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list_prefix(prefix)
+        }
+
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+    }
+
+    #[test]
+    fn uploader_source_read_failure_is_counted_and_preserved() {
+        let root = dir("uploader-error");
+        let primary = Arc::new(InjectedFailures::new(&root.join("primary")));
+        {
+            let substrate: Arc<dyn DurableSubstrate> = primary.clone();
+            let mut origin = L0Engine::<D1EventLog>::open(
+                L0Config::d1(root.join("origin-hot"))
+                    .with_shard_count(1)
+                    .with_seal_max_records(1),
+                substrate,
+            )
+            .unwrap();
+            origin.append("exec", "txn", "payload").unwrap();
+            origin.flush_and_wait_uploads().unwrap();
+        }
+
+        let secondary = Arc::new(InjectedFailures::new(&root.join("secondary")));
+        let primary_target: Arc<dyn DurableSubstrate> = primary.clone();
+        let secondary_target: Arc<dyn DurableSubstrate> = secondary;
+        let mut engine = L0Engine::<D1EventLog>::open_replicated(
+            L0Config::d1(root.join("backfill-hot")).with_shard_count(1),
+            vec![
+                ReplicaTarget::new("replica-0", primary_target),
+                ReplicaTarget::new("replica-1", secondary_target),
+            ],
+        )
+        .unwrap();
+        primary.fail_part_reads.store(true, Ordering::SeqCst);
+
+        assert_eq!(engine.backfill_under_replicated().unwrap(), 1);
+        engine.flush_and_wait_uploads().unwrap();
+
+        assert_eq!(engine.metrics().snapshot().uploader_errors, 1);
+        assert!(engine
+            .metrics()
+            .last_uploader_error()
+            .is_some_and(|error| error.contains("injected uploader source read failure")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_write_failures_are_counted_and_preserved() {
+        let root = dir("manifest-error");
+        let substrate = Arc::new(InjectedFailures::new(&root));
+        substrate.fail_manifest_writes.store(true, Ordering::SeqCst);
+        let target: Arc<dyn DurableSubstrate> = substrate;
+        let replicas = [ReplicaTarget::new("replica-0", target)];
+        let metrics = L0Metrics::new();
+
+        write_manifest_to_all(&replicas, &Mutex::new(0), DS, &manifest(1), 64, &metrics);
+
+        assert_eq!(metrics.snapshot().manifest_write_errors, 2);
+        assert!(metrics
+            .last_manifest_write_error()
+            .is_some_and(|error| error.contains("injected manifest snapshot write failure")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_poisoned_manifest_lock_does_not_poison_later_engine_calls() {
+        let root = dir("poison");
+        let substrate: Arc<dyn DurableSubstrate> =
+            Arc::new(LocalFsSubstrate::new(root.join("objects")).unwrap());
+        let engine = L0Engine::<D1EventLog>::open(
+            L0Config::d1(root.join("hot")).with_shard_count(1),
+            substrate,
+        )
+        .unwrap();
+        let before = engine.manifest_snapshot();
+        let manifest = Arc::clone(&engine.manifest);
+
+        let panicked = std::thread::spawn(move || {
+            let _guard = manifest.lock().expect("manifest starts unpoisoned");
+            panic!("injected panic while holding manifest lock");
+        })
+        .join();
+        assert!(panicked.is_err());
+
+        assert_eq!(engine.manifest_snapshot(), before);
+        engine.refresh_state_gauges();
+        assert_eq!(engine.reclaimed_through(), 0);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

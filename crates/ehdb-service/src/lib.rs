@@ -54,11 +54,31 @@ pub const DEFAULT_RETRIEVAL_CONTEXT_MAX_REQUEST_PAYLOAD_BYTES: usize = 1024 * 10
 pub const DEFAULT_RETRIEVAL_CONTEXT_MAX_RESULT_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_RETRIEVAL_CONTEXT_MAX_RECEIPT_PAYLOAD_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FlightAuthPolicy {
     DisabledForLocalReference,
     HeaderToken { header_name: String, token: String },
     ExternalRequired,
+}
+
+/// Hand-written so the shared secret never reaches a log line (noetl/ehdb#426).
+///
+/// `LocalArrowFlightServerConfig` derives `Debug` and embeds this policy, so a
+/// derived impl here would print the token wherever the server config is
+/// logged. The header name is not secret and stays visible; the token is
+/// replaced by a fixed marker that does not even reveal its length.
+impl std::fmt::Debug for FlightAuthPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DisabledForLocalReference => f.write_str("DisabledForLocalReference"),
+            Self::HeaderToken { header_name, .. } => f
+                .debug_struct("HeaderToken")
+                .field("header_name", header_name)
+                .field("token", &"<redacted>")
+                .finish(),
+            Self::ExternalRequired => f.write_str("ExternalRequired"),
+        }
+    }
 }
 
 impl FlightAuthPolicy {
@@ -102,7 +122,10 @@ impl FlightAuthPolicy {
                         "EHDB Flight auth header is missing",
                     ));
                 };
-                if value.to_str().ok() == Some(token.as_str()) {
+                // This vetted comparison is constant-time for equal-length values, so
+                // response timing does not disclose a matching-prefix length. It may
+                // return early for unequal lengths, which are not secret-critical.
+                if constant_time_eq::constant_time_eq(value.as_bytes(), token.as_bytes()) {
                     None
                 } else {
                     Some(Status::unauthenticated(
@@ -8375,6 +8398,53 @@ mod tests {
         .authorize_metadata(&MetadataMap::new())
         .unwrap();
         assert_eq!(missing.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[test]
+    fn flight_header_token_auth_policy_rejects_near_miss_tokens() {
+        let policy = FlightAuthPolicy::HeaderToken {
+            header_name: "x-ehdb-auth".to_string(),
+            token: "local-secret".to_string(),
+        };
+        for presented in [
+            "local-secreT",
+            "local-secre",
+            "local-secret-",
+            "mocal-secret",
+            "local secret",
+            "x",
+        ] {
+            let mut metadata = MetadataMap::new();
+            let value = presented.parse().unwrap_or_else(|error| {
+                panic!("valid near-miss metadata value {presented:?} failed to parse: {error}")
+            });
+            metadata.insert("x-ehdb-auth", value);
+            let status = policy
+                .authorize_metadata(&metadata)
+                .unwrap_or_else(|| panic!("{presented:?} must not authorize"));
+            assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        }
+    }
+
+    #[test]
+    fn flight_auth_debug_never_prints_the_token() {
+        let policy = FlightAuthPolicy::HeaderToken {
+            header_name: "x-ehdb-auth".to_string(),
+            token: "local-secret-do-not-log".to_string(),
+        };
+        let rendered = format!("{policy:?}");
+        assert!(rendered.contains("x-ehdb-auth"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(!rendered.contains("local-secret-do-not-log"), "{rendered}");
+
+        let config = LocalArrowFlightServerConfig {
+            auth_policy: policy,
+            ..LocalArrowFlightServerConfig::default()
+        };
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("local-secret-do-not-log"), "{rendered}");
+        let rendered = format!("{config:#?}");
+        assert!(!rendered.contains("local-secret-do-not-log"), "{rendered}");
     }
 
     #[test]
