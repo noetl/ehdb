@@ -666,7 +666,13 @@ fn vector_norm_squared(vector: &[f32]) -> f64 {
         .sum()
 }
 
-fn vector_norm(vector: &[f32]) -> f64 {
+/// Euclidean norm of an embedding, computed in `f64` (see
+/// [`cosine_similarity`]).
+///
+/// Public so other scorers that must rank identically to this crate (the
+/// reference vector projection in `ehdb-reference`, whose shadow/cutover
+/// parity depends on it) share this exact math instead of a copy.
+pub fn vector_norm(vector: &[f32]) -> f64 {
     vector_norm_squared(vector).sqrt()
 }
 
@@ -676,8 +682,13 @@ fn vector_norm(vector: &[f32]) -> f64 {
 /// If the result is not finite (an operand contains NaN or infinity, or the
 /// candidate is the zero vector) the score is `f32::NEG_INFINITY`, so such a
 /// candidate deterministically ranks below every real match and is excluded
-/// from hybrid score normalization.
-fn cosine_similarity(left: &[f32], right: &[f32], left_norm: f64) -> f32 {
+/// from hybrid score normalization. `left_norm` is [`vector_norm`] of `left`,
+/// precomputed once per query.
+///
+/// This is the single scoring function for retrieval vector search and the
+/// reference vector projection (`ehdb-reference`); both rank by it with a
+/// descending `total_cmp`, so their top-k orders stay identical.
+pub fn cosine_similarity(left: &[f32], right: &[f32], left_norm: f64) -> f32 {
     let dot: f64 = left
         .iter()
         .zip(right.iter())
