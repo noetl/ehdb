@@ -2886,8 +2886,27 @@ mod tests {
             outside_table,
             ehdb_core::EhdbError::InvalidState(_)
         ));
-        // `ObjectPath` deserializes without validation, so a legacy-shaped
-        // path can still arrive over the wire; the append must reject it.
+        // `ObjectPath` deserializes with the lenient persisted rule, so a
+        // legacy-shaped path can still arrive over the wire; the append must
+        // reject it. Root-escaping paths never deserialize at all.
+        let wire_with_path = |path: &str| {
+            let mut wire = serde_json::to_value(next_snapshot(
+                "txn-0004",
+                ObjectPath::new("tenant-a/placeholder.arrow").unwrap(),
+            ))
+            .unwrap();
+            wire["mutations"][0]["Catalog"]["CommitSnapshot"]["files"][0]["path"] =
+                serde_json::json!(path);
+            serde_json::from_value::<CommitTransaction>(wire)
+        };
+        assert!(wire_with_path("tenant-a/other.arrow").is_ok());
+        for escaping in [
+            "/tmp/x",
+            "../../x",
+            "tenant-a/system/tables/tenant-a_system_executions/../../escape",
+        ] {
+            assert!(wire_with_path(escaping).is_err(), "{escaping}");
+        }
         let legacy_shaped =
             serde_json::json!("tenant-a/system/tables/tenant-a_system_executions//part.arrow");
         let legacy_shaped: ObjectPath = serde_json::from_value(legacy_shaped).unwrap();

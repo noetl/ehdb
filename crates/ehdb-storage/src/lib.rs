@@ -7,8 +7,35 @@ use ehdb_core::{EhdbError, NamespaceName, Result, SnapshotId, TableId, TenantId}
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A relative, `/`-separated object key below an object-store root.
+///
+/// ⚠ Two validation levels (noetl/ehdb#456):
+///
+/// - **Strict** ([`Self::new`], [`Self::validate_strict`],
+///   [`Self::strict_segments`]): non-empty, relative, only `[A-Za-z0-9/_.-]`,
+///   and no empty, `.` or `..` segment. Every *live* boundary uses it: new
+///   journal appends, catalog snapshot-prefix checks, and every
+///   [`LocalObjectStore`] read and write.
+/// - **Persisted** ([`Self::validate_persisted`], and `Deserialize`): the
+///   strict rule, or the pre-#456 rule (relative, no `..` anywhere, same
+///   character set), which still allowed empty and `.` segments. Deserializing
+///   applies this rule, so a journal written by an older version still loads,
+///   yet a deserialized value can never be absolute or contain `..` and so
+///   can never name anything outside a store root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ObjectPath(String);
+
+impl<'de> Deserialize<'de> for ObjectPath {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let path = Self(String::deserialize(deserializer)?);
+        path.validate_persisted()
+            .map_err(|err| serde::de::Error::custom(err.to_string()))?;
+        Ok(path)
+    }
+}
 
 impl ObjectPath {
     pub fn new(path: impl Into<String>) -> Result<Self> {
@@ -24,6 +51,31 @@ impl ObjectPath {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Re-check this path against the strict rule of [`Self::new`].
+    ///
+    /// A deserialized path only satisfies the persisted rule; live write and
+    /// read boundaries must call this (or [`Self::strict_segments`]).
+    pub fn validate_strict(&self) -> Result<()> {
+        if Self::is_safe(self.as_str()) {
+            Ok(())
+        } else {
+            Err(EhdbError::Storage(format!(
+                "unsafe object path: {}",
+                self.as_str()
+            )))
+        }
+    }
+
+    /// The path's `/`-separated segments, after strict validation.
+    ///
+    /// Prefix checks must compare these segments instead of string prefixes,
+    /// so `tenant-a/system/tables/t/../../escape` can never pass as a path
+    /// below `tenant-a/system/tables/t/`.
+    pub fn strict_segments(&self) -> Result<Vec<&str>> {
+        self.validate_strict()?;
+        Ok(self.as_str().split('/').collect())
     }
 
     /// Validate an object path read from persisted data written by an older
@@ -498,14 +550,22 @@ impl LocalObjectStore {
         Self { root: root.into() }
     }
 
-    fn resolve(&self, path: &ObjectPath) -> PathBuf {
-        self.root.join(Path::new(path.as_str()))
+    /// Map an object path to a file below `root`.
+    ///
+    /// ⚠ Always strict, even for paths that came from a journal: a
+    /// deserialized [`ObjectPath`] only satisfies the persisted rule, and this
+    /// is the last point before the filesystem sees it.
+    fn resolve(&self, path: &ObjectPath) -> Result<PathBuf> {
+        let segments = path.strict_segments()?;
+        let mut resolved = self.root.clone();
+        resolved.extend(segments.iter().map(Path::new));
+        Ok(resolved)
     }
 }
 
 impl ImmutableObjectStore for LocalObjectStore {
     fn put_if_absent(&self, path: ObjectPath, bytes: &[u8]) -> Result<ObjectRef> {
-        let target = self.resolve(&path);
+        let target = self.resolve(&path)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|err| EhdbError::Storage(err.to_string()))?;
         }
@@ -561,7 +621,7 @@ impl ImmutableObjectStore for LocalObjectStore {
     }
 
     fn get(&self, path: &ObjectPath) -> Result<Vec<u8>> {
-        fs::read(self.resolve(path)).map_err(|err| EhdbError::Storage(err.to_string()))
+        fs::read(self.resolve(path)?).map_err(|err| EhdbError::Storage(err.to_string()))
     }
 }
 
@@ -1277,5 +1337,119 @@ mod tests {
         let path = ObjectPath::new("tenant-a/system/a..b.arrow").unwrap();
 
         assert_eq!(path.as_str(), "tenant-a/system/a..b.arrow");
+    }
+
+    /// noetl/ehdb#456: `Deserialize` must not be a way around `ObjectPath::new`
+    /// for anything that could leave a store root.
+    #[test]
+    fn deserialize_rejects_root_escaping_object_paths() {
+        for raw in [
+            "/tmp/x",
+            "../../x",
+            "tenant-a/system/tables/tenant-a_system_executions/../../escape",
+            "tenant-a\\..\\escape",
+            "tenant-a/\0/x",
+            "",
+        ] {
+            let decoded = serde_json::from_value::<ObjectPath>(serde_json::json!(raw));
+            assert!(decoded.is_err(), "{raw:?} must not deserialize");
+        }
+
+        let object_ref = serde_json::json!({
+            "path": "../../x",
+            "len": 1,
+            "digest": ObjectDigest::sha256(b"x").as_str(),
+            "placement": ObjectPlacement::local_dev(),
+        });
+        assert!(serde_json::from_value::<ObjectRef>(object_ref).is_err());
+    }
+
+    /// Journals written before #456 may hold empty or `.` segments; those
+    /// must still deserialize so an existing store keeps loading.
+    #[test]
+    fn deserialize_accepts_legacy_object_paths() {
+        for raw in [
+            "tenant-a/system/table/",
+            "tenant-a//object",
+            "tenant-a/./object",
+            "tenant-a/system/a..b.arrow",
+        ] {
+            let decoded: ObjectPath = serde_json::from_value(serde_json::json!(raw)).unwrap();
+            assert_eq!(decoded.as_str(), raw);
+        }
+    }
+
+    #[test]
+    fn strict_validation_rejects_legacy_object_paths() {
+        for raw in [
+            "tenant-a/system/table/",
+            "tenant-a//object",
+            "tenant-a/./object",
+        ] {
+            let decoded: ObjectPath = serde_json::from_value(serde_json::json!(raw)).unwrap();
+            assert!(decoded.validate_strict().is_err(), "{raw:?}");
+            assert!(decoded.strict_segments().is_err(), "{raw:?}");
+        }
+        let path = ObjectPath::new("tenant-a/system/tables/t/part.arrow").unwrap();
+        assert_eq!(
+            path.strict_segments().unwrap(),
+            ["tenant-a", "system", "tables", "t", "part.arrow"]
+        );
+    }
+
+    /// The store is the last boundary before the filesystem: even a path that
+    /// bypassed every constructor (built here through the private field) must
+    /// not read or write outside the configured root.
+    #[test]
+    fn local_store_never_reads_or_writes_outside_its_root() {
+        let base = temp_root();
+        let root = base.join("root");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.bin"), b"secret").unwrap();
+        let store = LocalObjectStore::new(&root);
+
+        let absolute = outside.join("absolute.bin").to_string_lossy().into_owned();
+        let mut paths = vec![
+            ObjectPath(absolute),
+            ObjectPath("../outside/escape.bin".to_string()),
+            ObjectPath("tenant-a/system/tables/t/../../../../outside/escape.bin".to_string()),
+            ObjectPath("tenant-a\\..\\..\\outside\\escape.bin".to_string()),
+            ObjectPath(String::new()),
+        ];
+        // Legacy shapes are accepted by `Deserialize`, but not by the store.
+        for raw in [
+            "tenant-a//object.bin",
+            "tenant-a/./object.bin",
+            "tenant-a/dir/",
+        ] {
+            paths.push(serde_json::from_value(serde_json::json!(raw)).unwrap());
+        }
+
+        for path in &paths {
+            let put = store.put_if_absent(path.clone(), b"payload").unwrap_err();
+            assert!(matches!(put, EhdbError::Storage(_)), "{path:?}: {put:?}");
+            let get = store.get(path).unwrap_err();
+            assert!(matches!(get, EhdbError::Storage(_)), "{path:?}: {get:?}");
+        }
+        let read_escape = store
+            .get(&ObjectPath("../outside/secret.bin".to_string()))
+            .unwrap_err();
+        assert!(matches!(read_escape, EhdbError::Storage(_)));
+
+        let mut outside_entries: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        outside_entries.sort();
+        assert_eq!(outside_entries, ["secret.bin"]);
+        assert!(!root.exists(), "rejected paths must not create directories");
+        let base_entries: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(base_entries, ["outside"]);
+
+        fs::remove_dir_all(base).unwrap();
     }
 }

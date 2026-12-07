@@ -195,19 +195,27 @@ impl InMemoryCatalog {
             )));
         }
         if enforce_file_prefix {
-            let table_prefix = format!(
-                "{}/{}/tables/{}/",
-                request.tenant, request.namespace, request.table_id
-            );
-            if let Some(file) = request
-                .files
-                .iter()
-                .find(|file| !file.path.as_str().starts_with(&table_prefix))
-            {
-                return Err(EhdbError::InvalidState(format!(
-                    "snapshot file {} is outside table path {table_prefix}",
-                    file.path.as_str()
-                )));
+            // ⚠ Compare strictly validated segments, never string prefixes: a
+            // deserialized path only meets the legacy rule, and a string
+            // prefix would accept `.../tables/<id>/./x` or `.../tables/<id>//x`
+            // (noetl/ehdb#456).
+            let table_prefix = [
+                request.tenant.as_str(),
+                request.namespace.as_str(),
+                "tables",
+                request.table_id.as_str(),
+            ];
+            for file in &request.files {
+                let segments = file.path.strict_segments()?;
+                if segments.len() <= table_prefix.len()
+                    || segments[..table_prefix.len()] != table_prefix
+                {
+                    return Err(EhdbError::InvalidState(format!(
+                        "snapshot file {} is outside table path {}/",
+                        file.path.as_str(),
+                        table_prefix.join("/")
+                    )));
+                }
             }
         }
 
@@ -643,6 +651,55 @@ mod tests {
             catalog.commit_snapshot(table_path_only).unwrap_err(),
             EhdbError::InvalidState(_)
         ));
+    }
+
+    /// noetl/ehdb#456: a deserialized path must not get past the table-prefix
+    /// check. Root-escaping values never deserialize; legacy-shaped values
+    /// deserialize (old journals must load) but are refused by live commits.
+    #[test]
+    fn serde_paths_cannot_bypass_the_snapshot_table_prefix() {
+        let mut catalog = InMemoryCatalog::default();
+        let table = catalog.create_table(create_table_request()).unwrap();
+        let request_json = |path: String| {
+            let mut value =
+                serde_json::to_value(commit_snapshot_request(table.id.clone(), "snapshot-0001"))
+                    .unwrap();
+            value["files"][0]["path"] = serde_json::json!(path);
+            serde_json::from_value::<CommitSnapshot>(value)
+        };
+
+        for escaping in [
+            "/tmp/x".to_string(),
+            "../../x".to_string(),
+            format!("tenant-a/system/tables/{}/../../escape", table.id),
+            format!(
+                "tenant-a/system/tables/{}/snapshots/../../../../x",
+                table.id
+            ),
+        ] {
+            assert!(request_json(escaping.clone()).is_err(), "{escaping}");
+        }
+
+        for legacy_shaped in [
+            "a//b".to_string(),
+            format!("tenant-a/system/tables/{}//part.arrow", table.id),
+            format!("tenant-a/system/tables/{}/./part.arrow", table.id),
+            format!("tenant-a/system/tables/{}/snapshots/", table.id),
+        ] {
+            let request = request_json(legacy_shaped.clone()).unwrap();
+            let error = catalog.commit_snapshot(request.clone()).unwrap_err();
+            assert!(
+                matches!(error, EhdbError::Storage(_)),
+                "{legacy_shaped}: {error:?}"
+            );
+            assert_eq!(catalog.snapshot_count(), 0);
+        }
+
+        // Replay keeps accepting a legacy-shaped path already in a journal.
+        let replayed =
+            request_json(format!("tenant-a/system/tables/{}/./part.arrow", table.id)).unwrap();
+        catalog.commit_replayed_snapshot(replayed).unwrap();
+        assert_eq!(catalog.snapshot_count(), 1);
     }
 
     #[test]
