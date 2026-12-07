@@ -13,9 +13,11 @@ use sha2::{Digest, Sha256};
 ///
 /// - **Strict** ([`Self::new`], [`Self::validate_strict`],
 ///   [`Self::strict_segments`]): non-empty, relative, only `[A-Za-z0-9/_.-]`,
-///   and no empty, `.` or `..` segment. Every *live* boundary uses it: new
-///   journal appends, catalog snapshot-prefix checks, and every
-///   [`LocalObjectStore`] read and write.
+///   no `..` anywhere (not even inside a segment, such as `a..b`), and no
+///   empty or `.` segment. Every *live* boundary uses it: new journal
+///   appends, catalog snapshot-prefix checks, and every [`LocalObjectStore`]
+///   read and write. The strict rule is a subset of the pre-#456 rule, so an
+///   older binary can still replay every path a newer one writes.
 /// - **Persisted** ([`Self::validate_persisted`], and `Deserialize`): the
 ///   strict rule, or the pre-#456 rule (relative, no `..` anywhere, same
 ///   character set), which still allowed empty and `.` segments. Deserializing
@@ -99,9 +101,14 @@ impl ObjectPath {
         }
     }
 
+    /// The strict rule. It must stay a subset of the pre-#456 rule (the
+    /// legacy branch of [`Self::validate_persisted`]): rejecting `..`
+    /// anywhere, not just as a whole segment, keeps every newly written path
+    /// replayable by an older binary.
     fn is_safe(path: &str) -> bool {
         !path.is_empty()
             && !path.starts_with('/')
+            && !path.contains("..")
             && Self::has_safe_characters(path)
             && path
                 .split('/')
@@ -651,6 +658,7 @@ pub fn verify_object_bytes(object: &ObjectRef, bytes: &[u8]) -> Result<()> {
 fn validate_file_name(file_name: &str) -> Result<()> {
     let valid = !file_name.is_empty()
         && !file_name.contains('/')
+        && !file_name.contains("..")
         && file_name
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'));
@@ -1332,11 +1340,106 @@ mod tests {
         assert!(ObjectPath::new("tenant a/object").is_err());
     }
 
+    /// Older binaries reject any path containing `..`, even inside a segment,
+    /// and re-validate on replay. A newer binary must never write such a path.
     #[test]
-    fn allows_two_dots_inside_an_object_path_segment() {
-        let path = ObjectPath::new("tenant-a/system/a..b.arrow").unwrap();
+    fn rejects_two_dots_inside_an_object_path_segment() {
+        for raw in [
+            "tenant-a/system/a..b.arrow",
+            "tenant-a/system/part..arrow",
+            "a/.../b",
+            "a/b..",
+            "..a/b",
+        ] {
+            assert!(ObjectPath::new(raw).is_err(), "{raw:?}");
+            let decoded = serde_json::from_value::<ObjectPath>(serde_json::json!(raw));
+            assert!(decoded.is_err(), "{raw:?} must not deserialize");
+        }
 
-        assert_eq!(path.as_str(), "tenant-a/system/a..b.arrow");
+        let (tenant, namespace, table, snapshot) = ids();
+        for file_name in ["part..arrow", "...", "a..b"] {
+            assert!(
+                table_snapshot_object_path(&tenant, &namespace, &table, &snapshot, file_name)
+                    .is_err(),
+                "{file_name:?}"
+            );
+        }
+    }
+
+    /// The pre-#456 `ObjectPath::new` rule, copied from origin/main. Older
+    /// binaries apply it to every path when replaying a journal.
+    fn pre_456_object_path_rule(path: &str) -> bool {
+        !path.is_empty()
+            && !path.starts_with('/')
+            && !path.contains("..")
+            && path
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '_' | '-' | '.'))
+    }
+
+    /// Downgrade compatibility (noetl/ehdb#456): every path the new live
+    /// validator accepts must also pass the old rule, so a store written by
+    /// this version stays replayable by an older binary as long as no
+    /// `DropTable`/`RevokeScan` record exists. Replay must also stay at least
+    /// as permissive as the old rule.
+    #[test]
+    fn strict_object_path_rule_is_a_subset_of_the_pre_456_rule() {
+        let segments = [
+            "",
+            ".",
+            "..",
+            "...",
+            "a",
+            "a.b",
+            "a..b",
+            "part..arrow",
+            ".hidden",
+            "trailing.",
+            "trailing..",
+            "-",
+            "_",
+            "a-b_c",
+            "A9",
+            "a b",
+            "a\\b",
+            "a\0b",
+            "é",
+        ];
+        let mut checked = 0;
+        let mut accepted = 0;
+        for first in segments {
+            for second in segments {
+                for third in segments {
+                    for candidate in [
+                        first.to_string(),
+                        format!("{first}/{second}"),
+                        format!("/{first}/{second}"),
+                        format!("{first}/{second}/{third}"),
+                        format!("{first}/{second}/"),
+                    ] {
+                        checked += 1;
+                        if ObjectPath::new(candidate.as_str()).is_ok() {
+                            accepted += 1;
+                            assert!(
+                                pre_456_object_path_rule(&candidate),
+                                "{candidate:?} passes the strict rule but an older binary \
+                                 would refuse to replay it"
+                            );
+                            let decoded: ObjectPath =
+                                serde_json::from_value(serde_json::json!(candidate)).unwrap();
+                            decoded.validate_strict().unwrap();
+                        }
+                        if pre_456_object_path_rule(&candidate) {
+                            serde_json::from_value::<ObjectPath>(serde_json::json!(candidate))
+                                .unwrap_or_else(|err| {
+                                    panic!("{candidate:?} replayed before #456 but not now: {err}")
+                                });
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000 && accepted > 100, "{checked} {accepted}");
     }
 
     /// noetl/ehdb#456: `Deserialize` must not be a way around `ObjectPath::new`
@@ -1372,7 +1475,6 @@ mod tests {
             "tenant-a/system/table/",
             "tenant-a//object",
             "tenant-a/./object",
-            "tenant-a/system/a..b.arrow",
         ] {
             let decoded: ObjectPath = serde_json::from_value(serde_json::json!(raw)).unwrap();
             assert_eq!(decoded.as_str(), raw);
