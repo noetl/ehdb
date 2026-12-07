@@ -8,25 +8,28 @@
 //! Load-bearing properties, all structural (not post-hoc):
 //!
 //! - **Read-only.** The surface reaches the projection tier only through the
-//!   [`ProjectionReadModel`] seam, whose sole method is a bounded read. The
-//!   write half of [`ProjectionDriver`] is unreachable from here.
-//! - **Committed / materialized only.** [`ProjectionReadModel::list_executions`]
+//!   [`crate::flight_sql::ProjectionReadModel`] seam, whose sole method is a
+//!   bounded read. The write half of [`ehdb_reference::ProjectionDriver`] is
+//!   unreachable from here.
+//! - **Committed / materialized only.**
+//!   [`crate::flight_sql::ProjectionReadModel::list_executions`]
 //!   returns the folded, materialized execution-state read-model — never
 //!   in-flight or dirty state.
 //! - **Secret-free.** The Arrow schema is a fixed set of projected,
-//!   non-payload columns ([`executions_schema`]). `result` / `error` /
+//!   non-payload columns ([`crate::flight_sql::executions_schema`]). `result` / `error` /
 //!   `context` / `workload` bodies are never selectable.
-//! - **Bounded.** Every query is clamped to [`MAX_LIMIT`] rows server-side.
+//! - **Bounded.** Every query is clamped to [`crate::flight_sql::MAX_LIMIT`] rows server-side.
 //! - **Scoped-token auth.** Token verification is delegated to a
-//!   [`ReadTokenVerifier`] the deploying role supplies (resolved from the
+//!   [`crate::flight_sql::ReadTokenVerifier`] the deploying role supplies (resolved from the
 //!   keychain / secret manager) — no token value lives in this crate.
 //!
 //! The projection read is served **on top of** the #178 worker-side read
-//! contract: [`ProjectionDriverReadModel`] adapts any [`ProjectionDriver`]
+//! contract: [`crate::flight_sql::ProjectionDriverReadModel`] adapts any
+//! [`ehdb_reference::ProjectionDriver`]
 //! (the same trait the `/api/ehdb/tiers/{tier}` handler resolves) into the
 //! read-only seam, so this surface reuses that read path rather than forking
 //! it. When the #178 worker-side handler lands, the deploying role can supply
-//! a [`ProjectionReadModel`] backed by that handler with no change here.
+//! a [`crate::flight_sql::ProjectionReadModel`] backed by that handler with no change here.
 
 // gRPC handlers return `Result<_, tonic::Status>`; `Status` is ~176 bytes, so
 // `result_large_err` fires on every Flight method. Boxing the standard gRPC

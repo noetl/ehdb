@@ -37,11 +37,11 @@
 //!   this stack **per op** (a stateless boundary), so every mirrored append pays
 //!   a fresh [`open`](DurableSegmentStore::open) — and a full replay is
 //!   O(segment), which dominated the deployed durable append rate
-//!   ([noetl/ehdb#267]). A small [`StoreCheckpoint`] sidecar (`event_count`,
+//!   ([noetl/ehdb#267]). A small `StoreCheckpoint` sidecar (`event_count`,
 //!   active-segment id + length, durable-consumer cursors) is rewritten after
 //!   each mutating op so open-for-append loads it in O(1) and skips the replay;
 //!   the offset index is materialized lazily on the first *read*
-//!   ([`ensure_index_loaded`](DurableSegmentStore::ensure_index_loaded)). It is
+//!   (`DurableSegmentStore::ensure_index_loaded`). It is
 //!   an optimization only — a missing / stale / inconsistent checkpoint falls
 //!   back to a full replay (replay-is-truth), and the checkpoint can never name
 //!   more durable data than the segments hold (it is rewritten strictly *after*
@@ -62,7 +62,7 @@
 //! ## Contract parity with [`EventLogDriver`]
 //!
 //! [`DurableEventLogDriver`] implements the same [`EventLogDriver`] trait as
-//! [`LocalReferenceEventLogDriver`](crate::LocalReferenceEventLogDriver): a
+//! [`crate::LocalReferenceEventLogDriver`]: a
 //! monotonic gapless global sequence from 1, per-execution scoped ordered
 //! reads, durable-consumer tail/ack, and replay-is-truth.  It is selectable via
 //! [`EventLogStorageBackend`] with `local_reference` staying the default, so
@@ -1012,7 +1012,7 @@ impl DurableSegmentStore {
 
     /// Ordered scan of the whole log by global sequence. Takes `&mut self`
     /// because a checkpoint-trust open defers the offset-index rebuild to the
-    /// first read ([`ensure_index_loaded`](Self::ensure_index_loaded)).
+    /// first read (`ensure_index_loaded`).
     pub fn scan_global(&mut self, request: &EventLogScanRequest) -> Result<EventLogScanOutcome> {
         self.ensure_index_loaded()?;
         if self.events.is_empty() {
@@ -1059,7 +1059,7 @@ impl DurableSegmentStore {
 
     /// Ordered read scoped to a single execution. Takes `&mut self` because a
     /// checkpoint-trust open defers the offset-index rebuild to the first read
-    /// ([`ensure_index_loaded`](Self::ensure_index_loaded)).
+    /// (`ensure_index_loaded`).
     pub fn read_execution(
         &mut self,
         request: &EventLogReadExecutionRequest,
@@ -1257,7 +1257,7 @@ impl DurableSegmentStore {
     ///    earlier `ConsumerCreate` / `Ack` frames. (Every consumer has acked
     ///    `>= watermark >= reclaimed_seq`, so a re-asserted `Ack` re-establishes
     ///    both the consumer and its cursor from surviving segments alone.)
-    /// 2. **Commit** the `fsync`'d [`ReclaimManifest`] — the point of no return.
+    /// 2. **Commit** the `fsync`'d `ReclaimManifest` — the point of no return.
     /// 3. **Unlink** the reclaimed segment files (best-effort — a crash here
     ///    leaves below-watermark leftovers the next open re-deletes via the
     ///    manifest, so the outcome is identical either way).
@@ -1574,7 +1574,7 @@ impl DurableSegmentStore {
 /// Exposed so the shared/object-store segment tier
 /// ([`crate::durable_eventlog_shared`]) can enumerate + publish a shard's
 /// segments by id — and materialize cold-loaded segments back — without
-/// re-deriving the naming that the store's own [`DurableSegmentStore::replay`]
+/// re-deriving the naming that the store's own `DurableSegmentStore::replay`
 /// depends on.
 pub fn segment_file_name(id: u64) -> String {
     format!("{SEGMENT_PREFIX}{id:016}{SEGMENT_SUFFIX}")

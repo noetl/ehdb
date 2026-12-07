@@ -13,9 +13,9 @@
 //!
 //! | resolver | bound at | consumes |
 //! | :-- | :-- | :-- |
-//! | [`resolve_placement`] | engine **open** | region, survival goal |
-//! | [`resolve_route`] | per **request** | region, shard, consistency |
-//! | [`resolve_visibility`] | per **read** | consistency, staleness |
+//! | [`crate::plan::resolve_placement`] | engine **open** | region, survival goal |
+//! | [`crate::plan::resolve_route`] | per **request** | region, shard, consistency |
+//! | [`crate::plan::resolve_visibility`] | per **read** | consistency, staleness |
 //!
 //! ## ⭐ The identity property
 //!
@@ -24,8 +24,8 @@
 //! makes every later phase's rollback trustworthy: a phase is then "give a
 //! resolver a non-default input", and reverting it is "stop doing that".
 //!
-//! [`PlacementPlan::today`], [`RoutePlan::today`] and
-//! [`VisibilityPlan::today`] name that baseline so a test can assert against
+//! [`crate::plan::PlacementPlan::today`], [`crate::plan::RoutePlan::today`] and
+//! [`crate::plan::VisibilityPlan::today`] name that baseline so a test can assert against
 //! it rather than restating literals.
 //!
 //! ## ⚠ Correction to the spec, found while building this
@@ -41,7 +41,7 @@
 //! So today is goal `Zone` at enforcement **`Shadow`**, not enforced `Zone`.
 //! Collapsing those into one value would make the identity plan claim an
 //! enforcement that does not exist — the plan would be wrong in the direction
-//! that reads as safer. Hence [`Enforcement`] is a separate axis.
+//! that reads as safer. Hence [`crate::plan::Enforcement`] is a separate axis.
 //!
 //! ## Where this lives, and why
 //!

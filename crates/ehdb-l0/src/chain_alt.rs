@@ -4,7 +4,7 @@
 //! that are easy to make and easy to get wrong:
 //!
 //! 1. **The abstraction is real** — a second, structurally different backend
-//!    implements [`EventStore`](crate::store_role::EventStore) without the
+//!    implements [`EventStore`] without the
 //!    trait bending to fit EHDB.
 //! 2. **The conformance suite discriminates** — it *rejects* a backend that
 //!    cannot provide a clause. A suite that passes everything is decoration.

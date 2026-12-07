@@ -51,7 +51,7 @@
 //! Because the worker constructs this stack **per op** (a stateless boundary — no
 //! in-memory state survives between appends), the running content digest is
 //! carried on the integrity sidecar itself: each publish persists the resumable
-//! [`XxHash64`] state over the committed prefix, and the next publish resumes it
+//! `XxHash64` state over the committed prefix, and the next publish resumes it
 //! and folds in only the delta. Without that persisted state the digest would
 //! need an O(committed) re-read of the whole prefix on **every** append — the same
 //! O(segment) cost this fix removes. The prefix is re-read exactly once, for a
@@ -86,7 +86,7 @@
 //! platform key into a NATS subject blew the 256-char subject cap) — the key
 //! width here is independent of any payload and can never approach a subject
 //! limit on whatever medium backs the trait. Each published object carries a
-//! byte-length + [`XxHash64`] content digest so a truncated or corrupted shared
+//! byte-length + `XxHash64` content digest so a truncated or corrupted shared
 //! object is a **hard error** on read, not a silently-shortened replay.
 //!
 //! Segments are addressed by position rather than by content hash because a
@@ -1169,12 +1169,12 @@ impl SharedTierEventLog {
     /// 1. **Reconcile** — adopt any already-published watermark locally first, so
     ///    the plan is computed against a store aligned with the shared state.
     /// 2. **Plan** the reclaim boundary from the owner's local consumer cursors
-    ///    ([`DurableEventLogDriver::plan_reclaim_boundary`]) — no mutation yet.
+    ///    ([`crate::durable_eventlog::DurableEventLogDriver::plan_reclaim_boundary`]) — no mutation yet.
     /// 3. **Commit the shared watermark** ([`SharedSegmentBackend::put_reclaim_watermark`])
     ///    — the cross-replica point of no return. From here every cold-load /
     ///    hydrate skips segments `<= watermark.segment`, so a reader can never
     ///    re-pull a segment this reclamation is about to remove.
-    /// 4. **Reclaim locally** to the boundary ([`DurableEventLogDriver::reclaim_to_segment`]),
+    /// 4. **Reclaim locally** to the boundary ([`crate::durable_eventlog::DurableEventLogDriver::reclaim_to_segment`]),
     ///    which write-forwards consumer state + `fsync`s the local manifest +
     ///    unlinks the local segments.
     /// 5. **Delete the shared objects** `<= watermark.segment`.

@@ -5,7 +5,7 @@
 //! ## Why this exists — single-writer coherence
 //!
 //! The durable segment store ([`crate::durable_eventlog`], slice 1) is the
-//! production disk format underneath the [`EventLogDriver`](crate::EventLogDriver)
+//! production disk format underneath the [`crate::EventLogDriver`]
 //! contract, but slice 1 *assumed* the caller was the sole writer. Under
 //! multiple replicas that assumption breaks: two pods appending to the same
 //! store diverge (each grows its own segment set / sequence). The prod-cutover

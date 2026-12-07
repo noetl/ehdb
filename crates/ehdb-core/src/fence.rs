@@ -30,7 +30,7 @@
 //!
 //! ⚠ **Be precise about what that does and does not guarantee.** The compiler
 //! guarantees a fence check happened before any mutation. It does **not**
-//! guarantee the [`MutationPath`] label a caller passes is the right one — the
+//! guarantee the [`crate::fence::MutationPath`] label a caller passes is the right one — the
 //! label makes coverage *observable*, which is a weaker claim than enforcing it.
 //! Conflating the two would be exactly the overclaim this whole programme keeps
 //! finding, so the per-path numbers are evidence for a human reading a scrape,
