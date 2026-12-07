@@ -783,9 +783,11 @@ pub struct FeedSubscription {
     sock: TcpStream,
     /// Every read on `sock` goes through here (cancel-safe; noetl/ehdb#426).
     frames: crate::FrameReader,
-    /// How long a parked read may go quiet before the peer is declared dead.
-    /// Cleared once a peer proves it does not heartbeat, so an older writer
-    /// never triggers a redial loop on a genuinely idle feed.
+    /// How long a parked read may go quiet. If the peer has not yet proven it
+    /// heartbeats, the first miss replaces the heartbeat-derived deadline with
+    /// [`hard_read_ceiling`]; a miss at that ceiling declares the peer dead.
+    /// `None` means heartbeat timeouts were opted out of or the hard ceiling was
+    /// explicitly disabled.
     read_deadline: Option<Duration>,
     /// Has this connection ever seen a heartbeat? Only then is a missed one
     /// evidence of a dead peer.
@@ -838,13 +840,13 @@ impl FeedSubscription {
 
     /// Receive the next delivered batch (one or more records in sort-key order).
     ///
-    /// Parking here is unbounded by design — the feed may legitimately be idle
-    /// for hours. What is *not* unbounded is waiting on a **dead** writer: while
-    /// parked this consumes the writer's heartbeat frames, and once the peer has
-    /// proven it heartbeats, [`HEARTBEAT_MISS_FACTOR`] missed beats return an
-    /// error so the caller resubscribes (noetl/ai-meta#225). A writer that never
-    /// heartbeats (a pre-#225 build) disarms the deadline on the first miss and
-    /// liveness falls back to TCP keepalive alone.
+    /// A healthy idle feed may remain parked for hours. While parked this
+    /// consumes the writer's heartbeat frames, and once the peer has proven it
+    /// heartbeats, [`HEARTBEAT_MISS_FACTOR`] missed beats return an error so the
+    /// caller resubscribes (noetl/ai-meta#225). For a writer that never
+    /// heartbeats (a pre-#225 build), the first miss switches to
+    /// [`hard_read_ceiling`]; a miss at that ceiling returns an error. Setting
+    /// the hard ceiling to `0` explicitly falls back to TCP keepalive alone.
     pub async fn recv_batch<R: DeserializeOwned>(&mut self) -> io::Result<Vec<R>> {
         loop {
             let body = match self.read_deadline {

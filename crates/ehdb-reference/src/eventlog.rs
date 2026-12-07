@@ -1199,6 +1199,15 @@ mod torn_tail_on_the_wire {
             .unwrap();
         drop(f);
 
+        // The torn bytes were written behind the driver's back. If
+        // `cache_collapses_replays_and_still_writes_through` (same binary,
+        // parallel thread) has `NOETL_EHDB_REFERENCE_RUNTIME_CACHE=true` set at
+        // this moment, the seed append left a cached runtime for this path and
+        // the "fresh" driver would read that instead of the file, seeing no torn
+        // tail. Drop it so this read always replays the file, as a restarted
+        // process would.
+        crate::invalidate_cached_runtime(&log);
+
         let fresh =
             LocalReferenceEventLogDriver::new(log, "tenant-a".to_string(), "system".to_string());
         let out = fresh
