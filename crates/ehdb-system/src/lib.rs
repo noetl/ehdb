@@ -308,7 +308,7 @@ impl LocalJsonlSystemLibraryCatalog {
             map_system_library_journal_decode_error,
         )?;
         for (_, entry) in read.entries {
-            apply_journal_entry(&mut inner, entry)?;
+            apply_replayed_journal_entry(&mut inner, entry)?;
         }
 
         Ok(Self {
@@ -373,12 +373,12 @@ impl LocalJsonlSystemLibraryCatalog {
     }
 }
 
-fn apply_journal_entry(
+fn apply_replayed_journal_entry(
     inner: &mut InMemorySystemLibraryCatalog,
     entry: SystemLibraryJournalEntry,
 ) -> Result<()> {
     match entry {
-        SystemLibraryJournalEntry::Publish(request) => inner.publish(request).map(|_| ()),
+        SystemLibraryJournalEntry::Publish(request) => inner.publish_replayed(request).map(|_| ()),
         SystemLibraryJournalEntry::Bind(request) => inner.bind(request).map(|_| ()),
     }
 }
@@ -399,7 +399,22 @@ fn map_system_library_journal_decode_error(line: usize, err: serde_json::Error) 
 
 impl InMemorySystemLibraryCatalog {
     pub fn publish(&mut self, request: PublishSystemLibrary) -> Result<WasmSystemLibrary> {
-        validate_publish_request(&request)?;
+        self.publish_inner(request, false)
+    }
+
+    /// Restore a library from a journal written before object-path validation
+    /// was tightened. New publications must use [`Self::publish`].
+    #[doc(hidden)]
+    pub fn publish_replayed(&mut self, request: PublishSystemLibrary) -> Result<WasmSystemLibrary> {
+        self.publish_inner(request, true)
+    }
+
+    fn publish_inner(
+        &mut self,
+        request: PublishSystemLibrary,
+        allow_legacy_object_path: bool,
+    ) -> Result<WasmSystemLibrary> {
+        validate_publish_request(&request, allow_legacy_object_path)?;
         if request.entry.is_empty() {
             return Err(EhdbError::InvalidIdentifier(
                 "system library entry export is required".to_string(),
@@ -512,11 +527,18 @@ impl InMemorySystemLibraryCatalog {
     }
 }
 
-fn validate_publish_request(request: &PublishSystemLibrary) -> Result<()> {
+fn validate_publish_request(
+    request: &PublishSystemLibrary,
+    allow_legacy_object_path: bool,
+) -> Result<()> {
     SystemLibraryPath::new(request.path.as_str()).map(|_| ())?;
     SystemLibraryRevision::new(request.revision.value()).map(|_| ())?;
     ModuleDigest::new(request.digest.as_str()).map(|_| ())?;
-    ObjectPath::new(request.object_path.as_str()).map(|_| ())?;
+    if allow_legacy_object_path {
+        request.object_path.validate_persisted()?;
+    } else {
+        ObjectPath::new(request.object_path.as_str()).map(|_| ())?;
+    }
     TransactionId::new(request.transaction_id.as_str()).map(|_| ())
 }
 
@@ -894,6 +916,39 @@ mod tests {
         assert_eq!(reopened.path(), path.as_path());
         assert_eq!(reopened.library_count(), 1);
         assert_eq!(reopened.binding_count(), 1);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn local_jsonl_catalog_replays_legacy_object_paths() {
+        let path = temp_log_path("legacy-object-path");
+        let mut publish = publish_entry_json();
+        publish["Publish"]["object_path"] =
+            serde_json::json!("system-libraries//catalog/module.wasm");
+        write_raw_journal(&path, &[publish]);
+
+        let mut reopened = LocalJsonlSystemLibraryCatalog::open(&path).unwrap();
+
+        assert_eq!(reopened.library_count(), 1);
+
+        // Replay-only: a new publication with a legacy-shaped path (which can
+        // arrive via serde, since `ObjectPath` deserializes unvalidated) is
+        // still rejected on the reopened catalog and never reaches disk.
+        let mut legacy_publish = publish_request("system/catalog/bootstrap", 2, '2');
+        let legacy_path = serde_json::json!("system-libraries//catalog/module-2.wasm");
+        legacy_publish.object_path = serde_json::from_value(legacy_path).unwrap();
+        assert!(reopened.publish(legacy_publish).is_err());
+        assert_eq!(reopened.library_count(), 1);
+        let after_reject = LocalJsonlSystemLibraryCatalog::open(&path).unwrap();
+        assert_eq!(after_reject.library_count(), 1);
+        drop(after_reject);
+
+        // Control: the same publication with a strict path is accepted.
+        reopened
+            .publish(publish_request("system/catalog/bootstrap", 2, '2'))
+            .unwrap();
+        assert_eq!(reopened.library_count(), 2);
 
         fs::remove_file(path).unwrap();
     }

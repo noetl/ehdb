@@ -7,18 +7,42 @@ use ehdb_core::{EhdbError, NamespaceName, Result, SnapshotId, TableId, TenantId}
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A relative, `/`-separated object key below an object-store root.
+///
+/// ⚠ Two validation levels (noetl/ehdb#456):
+///
+/// - **Strict** ([`Self::new`], [`Self::validate_strict`],
+///   [`Self::strict_segments`]): non-empty, relative, only `[A-Za-z0-9/_.-]`,
+///   no `..` anywhere (not even inside a segment, such as `a..b`), and no
+///   empty or `.` segment. Every *live* boundary uses it: new journal
+///   appends, catalog snapshot-prefix checks, and every [`LocalObjectStore`]
+///   read and write. The strict rule is a subset of the pre-#456 rule, so an
+///   older binary can still replay every path a newer one writes.
+/// - **Persisted** ([`Self::validate_persisted`], and `Deserialize`): the
+///   strict rule, or the pre-#456 rule (relative, no `..` anywhere, same
+///   character set), which still allowed empty and `.` segments. Deserializing
+///   applies this rule, so a journal written by an older version still loads,
+///   yet a deserialized value can never be absolute or contain `..` and so
+///   can never name anything outside a store root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ObjectPath(String);
+
+impl<'de> Deserialize<'de> for ObjectPath {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let path = Self(String::deserialize(deserializer)?);
+        path.validate_persisted()
+            .map_err(|err| serde::de::Error::custom(err.to_string()))?;
+        Ok(path)
+    }
+}
 
 impl ObjectPath {
     pub fn new(path: impl Into<String>) -> Result<Self> {
         let path = path.into();
-        let safe = !path.is_empty()
-            && !path.starts_with('/')
-            && !path.contains("..")
-            && path
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '_' | '-' | '.'));
+        let safe = Self::is_safe(&path);
 
         if safe {
             Ok(Self(path))
@@ -29,6 +53,71 @@ impl ObjectPath {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Re-check this path against the strict rule of [`Self::new`].
+    ///
+    /// A deserialized path only satisfies the persisted rule; live write and
+    /// read boundaries must call this (or [`Self::strict_segments`]).
+    pub fn validate_strict(&self) -> Result<()> {
+        if Self::is_safe(self.as_str()) {
+            Ok(())
+        } else {
+            Err(EhdbError::Storage(format!(
+                "unsafe object path: {}",
+                self.as_str()
+            )))
+        }
+    }
+
+    /// The path's `/`-separated segments, after strict validation.
+    ///
+    /// Prefix checks must compare these segments instead of string prefixes,
+    /// so `tenant-a/system/tables/t/../../escape` can never pass as a path
+    /// below `tenant-a/system/tables/t/`.
+    pub fn strict_segments(&self) -> Result<Vec<&str>> {
+        self.validate_strict()?;
+        Ok(self.as_str().split('/').collect())
+    }
+
+    /// Validate an object path read from persisted data written by an older
+    /// EHDB version.
+    ///
+    /// Older versions allowed empty and `.` segments. Journal replay accepts
+    /// those historical values so tightening [`Self::new`] does not make an
+    /// existing store unopenable. New callers must use [`Self::new`].
+    #[doc(hidden)]
+    pub fn validate_persisted(&self) -> Result<()> {
+        let path = self.as_str();
+        let legacy_safe = !path.is_empty()
+            && !path.starts_with('/')
+            && !path.contains("..")
+            && Self::has_safe_characters(path);
+
+        if Self::is_safe(path) || legacy_safe {
+            Ok(())
+        } else {
+            Err(EhdbError::Storage(format!("unsafe object path: {path}")))
+        }
+    }
+
+    /// The strict rule. It must stay a subset of the pre-#456 rule (the
+    /// legacy branch of [`Self::validate_persisted`]): rejecting `..`
+    /// anywhere, not just as a whole segment, keeps every newly written path
+    /// replayable by an older binary.
+    fn is_safe(path: &str) -> bool {
+        !path.is_empty()
+            && !path.starts_with('/')
+            && !path.contains("..")
+            && Self::has_safe_characters(path)
+            && path
+                .split('/')
+                .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+    }
+
+    fn has_safe_characters(path: &str) -> bool {
+        path.chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '_' | '-' | '.'))
     }
 }
 
@@ -468,14 +557,22 @@ impl LocalObjectStore {
         Self { root: root.into() }
     }
 
-    fn resolve(&self, path: &ObjectPath) -> PathBuf {
-        self.root.join(Path::new(path.as_str()))
+    /// Map an object path to a file below `root`.
+    ///
+    /// ⚠ Always strict, even for paths that came from a journal: a
+    /// deserialized [`ObjectPath`] only satisfies the persisted rule, and this
+    /// is the last point before the filesystem sees it.
+    fn resolve(&self, path: &ObjectPath) -> Result<PathBuf> {
+        let segments = path.strict_segments()?;
+        let mut resolved = self.root.clone();
+        resolved.extend(segments.iter().map(Path::new));
+        Ok(resolved)
     }
 }
 
 impl ImmutableObjectStore for LocalObjectStore {
     fn put_if_absent(&self, path: ObjectPath, bytes: &[u8]) -> Result<ObjectRef> {
-        let target = self.resolve(&path);
+        let target = self.resolve(&path)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|err| EhdbError::Storage(err.to_string()))?;
         }
@@ -531,7 +628,7 @@ impl ImmutableObjectStore for LocalObjectStore {
     }
 
     fn get(&self, path: &ObjectPath) -> Result<Vec<u8>> {
-        fs::read(self.resolve(path)).map_err(|err| EhdbError::Storage(err.to_string()))
+        fs::read(self.resolve(path)?).map_err(|err| EhdbError::Storage(err.to_string()))
     }
 }
 
@@ -561,6 +658,7 @@ pub fn verify_object_bytes(object: &ObjectRef, bytes: &[u8]) -> Result<()> {
 fn validate_file_name(file_name: &str) -> Result<()> {
     let valid = !file_name.is_empty()
         && !file_name.contains('/')
+        && !file_name.contains("..")
         && file_name
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'));
@@ -1233,7 +1331,227 @@ mod tests {
     #[test]
     fn rejects_unsafe_object_paths() {
         assert!(ObjectPath::new("../secret").is_err());
+        assert!(ObjectPath::new("./secret").is_err());
+        assert!(ObjectPath::new("tenant-a/../secret").is_err());
+        assert!(ObjectPath::new("tenant-a/./object").is_err());
+        assert!(ObjectPath::new("tenant-a//object").is_err());
+        assert!(ObjectPath::new("tenant-a/object/").is_err());
         assert!(ObjectPath::new("/absolute/path").is_err());
         assert!(ObjectPath::new("tenant a/object").is_err());
+    }
+
+    /// Older binaries reject any path containing `..`, even inside a segment,
+    /// and re-validate on replay. A newer binary must never write such a path.
+    #[test]
+    fn rejects_two_dots_inside_an_object_path_segment() {
+        for raw in [
+            "tenant-a/system/a..b.arrow",
+            "tenant-a/system/part..arrow",
+            "a/.../b",
+            "a/b..",
+            "..a/b",
+        ] {
+            assert!(ObjectPath::new(raw).is_err(), "{raw:?}");
+            let decoded = serde_json::from_value::<ObjectPath>(serde_json::json!(raw));
+            assert!(decoded.is_err(), "{raw:?} must not deserialize");
+        }
+
+        let (tenant, namespace, table, snapshot) = ids();
+        for file_name in ["part..arrow", "...", "a..b"] {
+            assert!(
+                table_snapshot_object_path(&tenant, &namespace, &table, &snapshot, file_name)
+                    .is_err(),
+                "{file_name:?}"
+            );
+        }
+    }
+
+    /// The pre-#456 `ObjectPath::new` rule, copied from origin/main. Older
+    /// binaries apply it to every path when replaying a journal.
+    fn pre_456_object_path_rule(path: &str) -> bool {
+        !path.is_empty()
+            && !path.starts_with('/')
+            && !path.contains("..")
+            && path
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '_' | '-' | '.'))
+    }
+
+    /// Downgrade compatibility (noetl/ehdb#456): every path the new live
+    /// validator accepts must also pass the old rule, so a store written by
+    /// this version stays replayable by an older binary as long as no
+    /// `DropTable`/`RevokeScan` record exists. Replay must also stay at least
+    /// as permissive as the old rule.
+    #[test]
+    fn strict_object_path_rule_is_a_subset_of_the_pre_456_rule() {
+        let segments = [
+            "",
+            ".",
+            "..",
+            "...",
+            "a",
+            "a.b",
+            "a..b",
+            "part..arrow",
+            ".hidden",
+            "trailing.",
+            "trailing..",
+            "-",
+            "_",
+            "a-b_c",
+            "A9",
+            "a b",
+            "a\\b",
+            "a\0b",
+            "é",
+        ];
+        let mut checked = 0;
+        let mut accepted = 0;
+        for first in segments {
+            for second in segments {
+                for third in segments {
+                    for candidate in [
+                        first.to_string(),
+                        format!("{first}/{second}"),
+                        format!("/{first}/{second}"),
+                        format!("{first}/{second}/{third}"),
+                        format!("{first}/{second}/"),
+                    ] {
+                        checked += 1;
+                        if ObjectPath::new(candidate.as_str()).is_ok() {
+                            accepted += 1;
+                            assert!(
+                                pre_456_object_path_rule(&candidate),
+                                "{candidate:?} passes the strict rule but an older binary \
+                                 would refuse to replay it"
+                            );
+                            let decoded: ObjectPath =
+                                serde_json::from_value(serde_json::json!(candidate)).unwrap();
+                            decoded.validate_strict().unwrap();
+                        }
+                        if pre_456_object_path_rule(&candidate) {
+                            serde_json::from_value::<ObjectPath>(serde_json::json!(candidate))
+                                .unwrap_or_else(|err| {
+                                    panic!("{candidate:?} replayed before #456 but not now: {err}")
+                                });
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000 && accepted > 100, "{checked} {accepted}");
+    }
+
+    /// noetl/ehdb#456: `Deserialize` must not be a way around `ObjectPath::new`
+    /// for anything that could leave a store root.
+    #[test]
+    fn deserialize_rejects_root_escaping_object_paths() {
+        for raw in [
+            "/tmp/x",
+            "../../x",
+            "tenant-a/system/tables/tenant-a_system_executions/../../escape",
+            "tenant-a\\..\\escape",
+            "tenant-a/\0/x",
+            "",
+        ] {
+            let decoded = serde_json::from_value::<ObjectPath>(serde_json::json!(raw));
+            assert!(decoded.is_err(), "{raw:?} must not deserialize");
+        }
+
+        let object_ref = serde_json::json!({
+            "path": "../../x",
+            "len": 1,
+            "digest": ObjectDigest::sha256(b"x").as_str(),
+            "placement": ObjectPlacement::local_dev(),
+        });
+        assert!(serde_json::from_value::<ObjectRef>(object_ref).is_err());
+    }
+
+    /// Journals written before #456 may hold empty or `.` segments; those
+    /// must still deserialize so an existing store keeps loading.
+    #[test]
+    fn deserialize_accepts_legacy_object_paths() {
+        for raw in [
+            "tenant-a/system/table/",
+            "tenant-a//object",
+            "tenant-a/./object",
+        ] {
+            let decoded: ObjectPath = serde_json::from_value(serde_json::json!(raw)).unwrap();
+            assert_eq!(decoded.as_str(), raw);
+        }
+    }
+
+    #[test]
+    fn strict_validation_rejects_legacy_object_paths() {
+        for raw in [
+            "tenant-a/system/table/",
+            "tenant-a//object",
+            "tenant-a/./object",
+        ] {
+            let decoded: ObjectPath = serde_json::from_value(serde_json::json!(raw)).unwrap();
+            assert!(decoded.validate_strict().is_err(), "{raw:?}");
+            assert!(decoded.strict_segments().is_err(), "{raw:?}");
+        }
+        let path = ObjectPath::new("tenant-a/system/tables/t/part.arrow").unwrap();
+        assert_eq!(
+            path.strict_segments().unwrap(),
+            ["tenant-a", "system", "tables", "t", "part.arrow"]
+        );
+    }
+
+    /// The store is the last boundary before the filesystem: even a path that
+    /// bypassed every constructor (built here through the private field) must
+    /// not read or write outside the configured root.
+    #[test]
+    fn local_store_never_reads_or_writes_outside_its_root() {
+        let base = temp_root();
+        let root = base.join("root");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.bin"), b"secret").unwrap();
+        let store = LocalObjectStore::new(&root);
+
+        let absolute = outside.join("absolute.bin").to_string_lossy().into_owned();
+        let mut paths = vec![
+            ObjectPath(absolute),
+            ObjectPath("../outside/escape.bin".to_string()),
+            ObjectPath("tenant-a/system/tables/t/../../../../outside/escape.bin".to_string()),
+            ObjectPath("tenant-a\\..\\..\\outside\\escape.bin".to_string()),
+            ObjectPath(String::new()),
+        ];
+        // Legacy shapes are accepted by `Deserialize`, but not by the store.
+        for raw in [
+            "tenant-a//object.bin",
+            "tenant-a/./object.bin",
+            "tenant-a/dir/",
+        ] {
+            paths.push(serde_json::from_value(serde_json::json!(raw)).unwrap());
+        }
+
+        for path in &paths {
+            let put = store.put_if_absent(path.clone(), b"payload").unwrap_err();
+            assert!(matches!(put, EhdbError::Storage(_)), "{path:?}: {put:?}");
+            let get = store.get(path).unwrap_err();
+            assert!(matches!(get, EhdbError::Storage(_)), "{path:?}: {get:?}");
+        }
+        let read_escape = store
+            .get(&ObjectPath("../outside/secret.bin".to_string()))
+            .unwrap_err();
+        assert!(matches!(read_escape, EhdbError::Storage(_)));
+
+        let mut outside_entries: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        outside_entries.sort();
+        assert_eq!(outside_entries, ["secret.bin"]);
+        assert!(!root.exists(), "rejected paths must not create directories");
+        let base_entries: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(base_entries, ["outside"]);
+
+        fs::remove_dir_all(base).unwrap();
     }
 }

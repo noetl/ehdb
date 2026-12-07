@@ -345,8 +345,23 @@ reference catalog rejects grants for missing tables and duplicate grants.
 `CatalogMutation::GrantScan` makes the metadata replayable through
 `ehdb-reference` and `LocalReferenceRuntime`. `ehdb-service` can now use
 that replayed metadata through `FlightScanGrantPolicy` for local Arrow
-Flight scan authorization. Production IAM, policy evaluation,
-revocation, and non-loopback service exposure remain future surfaces.
+Flight scan authorization. Production IAM, policy evaluation, and
+non-loopback service exposure remain future surfaces.
+
+`CatalogMutation::RevokeScan` removes a scan grant and
+`CatalogMutation::DropTable` removes a table with its snapshot metadata
+and grants. Dropped tables' immutable objects stay in the store, so
+snapshot IDs are never reused across incarnations of a table ID (live
+commits refuse a used ID; `InMemoryCatalog::mint_snapshot_id` returns a
+fresh one). Object paths are validated strictly at every live boundary,
+including every `LocalObjectStore` read and write, while journal replay
+keeps accepting legacy path shapes that cannot escape the store root.
+
+⚠⚠ **No downgrade:** once a `DropTable` or `RevokeScan` record is in the
+journal, binaries that predate them cannot open the store. Back up the
+journal and object store, upgrade every reader, and verify before
+issuing either mutation. See
+[docs/catalog-upgrade.md](docs/catalog-upgrade.md).
 
 Catalog metadata JSON decoding rejects unknown fields on tables,
 snapshots, scan grants, create-table requests, snapshot commits, scan
