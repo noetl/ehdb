@@ -83,22 +83,63 @@ pub struct VectorHit {
     pub embedding: Vec<f32>,
 }
 
-/// Cosine similarity of two equal-length vectors (0 if either is zero-norm or
-/// lengths differ).
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    if a.len() != b.len() {
+/// Squared L2 norm of `v`, accumulated in `f64` (no `f32` overflow for finite
+/// inputs; NaN/infinity propagate).
+fn norm_squared_f64(v: &[f32]) -> f64 {
+    v.iter().fold(0.0f64, |acc, x| {
+        let x = f64::from(*x);
+        acc + x * x
+    })
+}
+
+/// Cosine similarity of `query` (with precomputed squared norm `query_norm_sq`,
+/// see [`norm_squared_f64`]) and `candidate`.
+///
+/// Precedence (noetl/ehdb#459):
+/// 1. lengths differ → `0.0` (D6's documented behaviour);
+/// 2. any non-finite operand (NaN or infinity in either vector, i.e. a
+///    non-finite dot product or squared norm) → `f32::NEG_INFINITY`, so the
+///    point ranks last — even when the other side is zero-norm;
+/// 3. otherwise either side zero-norm → `0.0` (D6's documented behaviour);
+/// 4. otherwise the cosine, narrowed to `f32` at the end.
+///
+/// One pass over the pair accumulates the dot product and the candidate's
+/// squared norm in `f64`, so any finite `f32` input (e.g. `[3e38, 3e38]`)
+/// yields a finite score. Same semantics as the retrieval scorer from
+/// noetl/ehdb#457, except zero-norm keeps D6's documented 0.0.
+fn cosine(query: &[f32], query_norm_sq: f64, candidate: &[f32]) -> f32 {
+    if query.len() != candidate.len() {
         return 0.0;
     }
-    let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
-    for (x, y) in a.iter().zip(b.iter()) {
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
+    let (mut dot, mut cand_norm_sq) = (0.0f64, 0.0f64);
+    for (q, c) in query.iter().zip(candidate.iter()) {
+        let (q, c) = (f64::from(*q), f64::from(*c));
+        dot += q * c;
+        cand_norm_sq += c * c;
     }
-    if na == 0.0 || nb == 0.0 {
+    // Non-finite operands are checked before the zero-norm rule, so a zero
+    // vector paired with a NaN/inf vector still ranks last.
+    if !(dot.is_finite() && query_norm_sq.is_finite() && cand_norm_sq.is_finite()) {
+        return f32::NEG_INFINITY;
+    }
+    if query_norm_sq == 0.0 || cand_norm_sq == 0.0 {
         return 0.0;
     }
-    dot / (na.sqrt() * nb.sqrt())
+    let score = dot / (query_norm_sq.sqrt() * cand_norm_sq.sqrt());
+    if score.is_finite() {
+        score as f32
+    } else {
+        f32::NEG_INFINITY
+    }
+}
+
+/// `top_k` ranking: score descending by [`f32::total_cmp`] (non-finite scores
+/// are `NEG_INFINITY` and sort last), then `point_id` ascending as a
+/// deterministic tie-break.
+fn rank_order(a: &VectorHit, b: &VectorHit) -> std::cmp::Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then_with(|| a.point_id.cmp(&b.point_id))
 }
 
 /// **The D6 vector store** — upsert / top-k cosine / delete over the generic
@@ -176,20 +217,17 @@ impl VectorStore {
     /// **top-k cosine** — the `k` live points in `collection` most similar to
     /// `query`, highest score first.
     pub fn top_k(&self, collection: &str, query: &[f32], k: usize) -> Result<Vec<VectorHit>> {
+        let query_norm_sq = norm_squared_f64(query);
         let mut hits: Vec<VectorHit> = self
             .live_points(collection)?
             .into_iter()
             .map(|op| VectorHit {
-                score: cosine(query, &op.embedding),
+                score: cosine(query, query_norm_sq, &op.embedding),
                 point_id: op.point_id,
                 embedding: op.embedding,
             })
             .collect();
-        hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        hits.sort_by(rank_order);
         hits.truncate(k);
         Ok(hits)
     }
@@ -214,5 +252,101 @@ impl VectorStore {
     /// The underlying generic engine.
     pub fn engine(&self) -> &L0Engine<VectorDataset> {
         &self.engine
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    fn hit(point_id: &str, score: f32) -> VectorHit {
+        VectorHit {
+            point_id: point_id.to_string(),
+            score,
+            embedding: Vec::new(),
+        }
+    }
+
+    /// noetl/ehdb#459: the comparator itself breaks equal scores by `point_id`
+    /// ascending, independent of input order (`live_points` already yields
+    /// point-id order and `sort_by` is stable, so the integration test alone
+    /// could not catch a missing tie-break).
+    #[test]
+    fn rank_order_breaks_ties_by_point_id_regardless_of_input_order() {
+        let (a, b) = (hit("a", 0.5), hit("b", 0.5));
+        assert_eq!(rank_order(&b, &a), Ordering::Greater);
+        assert_eq!(rank_order(&a, &b), Ordering::Less);
+        assert_eq!(rank_order(&a, &a), Ordering::Equal);
+
+        let mut hits = [
+            hit("d", f32::NEG_INFINITY),
+            hit("c", 0.5),
+            hit("b", 0.9),
+            hit("a", 0.5),
+            hit("0", f32::NEG_INFINITY),
+        ];
+        hits.sort_by(rank_order);
+        let ids: Vec<&str> = hits.iter().map(|h| h.point_id.as_str()).collect();
+        assert_eq!(ids, ["b", "a", "c", "0", "d"]);
+    }
+
+    #[test]
+    fn cosine_preserves_documented_semantics() {
+        let q = [3e38f32, 3e38];
+        let qn = norm_squared_f64(&q);
+        let s = cosine(&q, qn, &[3e38, 3e38]);
+        assert!(
+            s.is_finite() && (s - 1.0).abs() < 1e-6,
+            "huge finite -> {s}"
+        );
+        assert_eq!(cosine(&q, qn, &[1.0]), 0.0, "length mismatch");
+        assert_eq!(cosine(&q, qn, &[0.0, 0.0]), 0.0, "zero-norm candidate");
+        assert_eq!(
+            cosine(&[0.0, 0.0], 0.0, &[1.0, 1.0]),
+            0.0,
+            "zero-norm query"
+        );
+        assert_eq!(cosine(&q, qn, &[f32::NAN, 1.0]), f32::NEG_INFINITY);
+        assert_eq!(cosine(&q, qn, &[f32::INFINITY, 1.0]), f32::NEG_INFINITY);
+        let nan_q = [f32::NAN, 1.0];
+        let nan_qn = norm_squared_f64(&nan_q);
+        assert_eq!(cosine(&nan_q, nan_qn, &[1.0, 1.0]), f32::NEG_INFINITY);
+    }
+
+    /// Codex round-2 P2: a non-finite operand ranks last even when the other
+    /// side is zero-norm, in both operand orders; finite zero-norm stays 0.0.
+    #[test]
+    fn cosine_non_finite_beats_zero_norm_in_both_orders() {
+        let zero = [0.0f32, 0.0];
+        let zn = norm_squared_f64(&zero);
+        assert_eq!(zn, 0.0);
+        for bad in [
+            [f32::NAN, 0.0],
+            [f32::INFINITY, 0.0],
+            [f32::NEG_INFINITY, 0.0],
+        ] {
+            assert_eq!(
+                cosine(&zero, zn, &bad),
+                f32::NEG_INFINITY,
+                "zero query vs {bad:?}"
+            );
+            let bn = norm_squared_f64(&bad);
+            assert_eq!(
+                cosine(&bad, bn, &zero),
+                f32::NEG_INFINITY,
+                "{bad:?} query vs zero"
+            );
+        }
+        assert_eq!(cosine(&zero, zn, &zero), 0.0, "zero vs zero");
+        assert_eq!(cosine(&zero, zn, &[1.0, -2.0]), 0.0, "zero vs finite");
+        let fin = [1.0f32, -2.0];
+        assert_eq!(
+            cosine(&fin, norm_squared_f64(&fin), &zero),
+            0.0,
+            "finite vs zero"
+        );
+        // Length mismatch still wins over non-finite (documented 0.0).
+        assert_eq!(cosine(&zero, zn, &[f32::NAN]), 0.0, "length mismatch");
     }
 }

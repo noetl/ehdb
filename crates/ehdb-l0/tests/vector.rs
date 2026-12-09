@@ -119,3 +119,80 @@ fn vectors_survive_a_dead_replica() {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+/// noetl/ehdb#459: huge finite embeddings score finite (f64 accumulation),
+/// non-finite scores rank last, ties break by `point_id`, and the documented
+/// zero-norm / length-mismatch → 0.0 behaviour is preserved.
+#[test]
+fn top_k_is_finite_total_and_deterministic_for_extreme_embeddings() {
+    let obj = unique_dir("obj-459");
+    let local = unique_dir("local-459");
+    let store: Arc<dyn DurableSubstrate> = Arc::new(LocalFsSubstrate::new(&obj).unwrap());
+    let mut v =
+        VectorStore::open(VectorStore::config(&local).with_seal_max_records(4), store).unwrap();
+
+    v.upsert("c", "huge", vec![3e38, 3e38]).unwrap();
+    v.upsert("c", "tie-b", vec![1.0, 0.0]).unwrap();
+    v.upsert("c", "tie-a", vec![2.0, 0.0]).unwrap(); // same direction → same score
+    v.upsert("c", "neg", vec![-1.0, -1.0]).unwrap();
+    v.upsert("c", "nan", vec![f32::NAN, 1.0]).unwrap();
+    v.upsert("c", "zero", vec![0.0, 0.0]).unwrap();
+    v.upsert("c", "short", vec![1.0]).unwrap();
+
+    let query = [3e38f32, 3e38];
+    let hits = v.top_k("c", &query, 10).unwrap();
+    assert_eq!(hits.len(), 7);
+    for h in &hits {
+        assert!(
+            h.score.is_finite() || h.score == f32::NEG_INFINITY,
+            "{} scored {}",
+            h.point_id,
+            h.score
+        );
+    }
+    let score = |id: &str| hits.iter().find(|h| h.point_id == id).unwrap().score;
+    assert!(score("huge").is_finite());
+    assert!((score("huge") - 1.0).abs() < 1e-6, "huge ≈ 1.0");
+    assert_eq!(score("tie-a"), score("tie-b"));
+    assert!(score("neg") < 0.0);
+    assert_eq!(score("zero"), 0.0, "zero-norm still scores 0");
+    assert_eq!(score("short"), 0.0, "length mismatch still scores 0");
+    assert_eq!(score("nan"), f32::NEG_INFINITY);
+
+    let ids: Vec<String> = hits.iter().map(|h| h.point_id.clone()).collect();
+    assert_eq!(
+        ids,
+        ["huge", "tie-a", "tie-b", "short", "zero", "neg", "nan"],
+        "score desc, then point_id asc; non-finite last"
+    );
+    for _ in 0..5 {
+        let again: Vec<String> = v
+            .top_k("c", &query, 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.point_id)
+            .collect();
+        assert_eq!(again, ids, "repeated top_k is identical");
+    }
+    // truncate applies after the total sort.
+    let top2: Vec<String> = v
+        .top_k("c", &query, 2)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.point_id)
+        .collect();
+    assert_eq!(top2, ["huge", "tie-a"]);
+
+    // Codex round-2 P2: a zero query must not lift a NaN point to 0.0 — it
+    // still ranks last, below every finite (here all 0.0) score.
+    let zero_hits = v.top_k("c", &[0.0, 0.0], 10).unwrap();
+    let last = zero_hits.last().unwrap();
+    assert_eq!(last.point_id, "nan");
+    assert_eq!(last.score, f32::NEG_INFINITY);
+    for h in &zero_hits[..zero_hits.len() - 1] {
+        assert_eq!(h.score, 0.0, "{} under a zero query", h.point_id);
+    }
+
+    let _ = std::fs::remove_dir_all(&obj);
+    let _ = std::fs::remove_dir_all(&local);
+}
