@@ -149,24 +149,26 @@ impl KvCoordinator {
     /// Purely a space reclaim — correctness already comes from the read-side
     /// filter, so a sweep that never runs makes the log grow but can never
     /// resurrect an expired key.
+    ///
+    /// The scan and the deletes run under **one** held guard (noetl/ehdb#461).
+    /// Releasing the lock between them let a concurrent `put` land a fresh
+    /// entry for a key the scan had already marked expired, and the delete
+    /// pass then erased that fresh entry — at worst a just-taken pending claim.
     pub async fn sweep_expired(&self, bucket: &str) -> io::Result<usize> {
         let prefix = format!("{bucket}/");
-        let now = now_ms();
-        let doomed: Vec<String> = {
-            let store = self.store.lock().await;
-            store
-                .prefix_scan(&prefix)
-                .map_err(io_err)?
-                .into_iter()
-                .filter(|(_, v)| {
-                    serde_json::from_str::<Envelope>(v)
-                        .map(|e| e.expired(now))
-                        .unwrap_or(false)
-                })
-                .map(|(k, _)| k)
-                .collect()
-        };
         let mut store = self.store.lock().await;
+        let now = now_ms();
+        let doomed: Vec<String> = store
+            .prefix_scan(&prefix)
+            .map_err(io_err)?
+            .into_iter()
+            .filter(|(_, v)| {
+                serde_json::from_str::<Envelope>(v)
+                    .map(|e| e.expired(now))
+                    .unwrap_or(false)
+            })
+            .map(|(k, _)| k)
+            .collect();
         let mut n = 0;
         for k in doomed {
             if store.delete(&k).map_err(io_err)?.is_some() {
@@ -528,6 +530,85 @@ mod tests {
         // Still physically present until swept — the read filter is what protects us.
         assert_eq!(c.sweep_expired("sessions").await.unwrap(), 1);
         assert_eq!(c.sweep_expired("sessions").await.unwrap(), 0);
+    }
+
+    /// noetl/ehdb#461 — a sweep deletes only entries that are expired *now*:
+    /// expired entries go, while live entries and keys re-put after expiry
+    /// (overwritten with a fresh envelope) survive.
+    #[tokio::test]
+    async fn sweep_removes_only_expired_and_spares_fresh_and_overwritten() {
+        let c = coordinator("sweep-sel");
+        c.put("claims", "dead", "old".into(), 1).await.unwrap();
+        c.put("claims", "reput", "old".into(), 1).await.unwrap();
+        c.put("claims", "live", "v".into(), 0).await.unwrap();
+        c.put("claims", "ttl-live", "v".into(), 60_000)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // `reput` expired, then got a fresh value before the sweep ran.
+        c.put("claims", "reput", "fresh".into(), 60_000)
+            .await
+            .unwrap();
+
+        assert_eq!(c.sweep_expired("claims").await.unwrap(), 1);
+        assert_eq!(c.get("claims", "dead").await.unwrap(), None);
+        assert_eq!(
+            c.get("claims", "reput").await.unwrap(),
+            Some("fresh".into()),
+            "a key re-put after expiry must survive the sweep"
+        );
+        assert_eq!(c.get("claims", "live").await.unwrap(), Some("v".into()));
+        assert_eq!(c.get("claims", "ttl-live").await.unwrap(), Some("v".into()));
+        assert_eq!(c.sweep_expired("claims").await.unwrap(), 0);
+    }
+
+    /// noetl/ehdb#461 — race a sweep against a fresh re-put of a key the sweep
+    /// sees as expired. Whichever order the two take the lock in, the fresh
+    /// value must survive: either the sweep deletes the stale entry first and
+    /// the put lands after, or the put lands first and the sweep sees it live.
+    /// Before the fix the sweep dropped its lock between scan and delete, so a
+    /// put landing in that gap was erased. With the fix this cannot fail; the
+    /// old code failed it intermittently.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_reput_survives_sweep() {
+        let c = coordinator("sweep-race");
+        const KEYS: usize = 16;
+        for round in 0..50 {
+            for i in 0..KEYS {
+                c.put("claims", &format!("k{i}"), "stale".into(), 1)
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(3)).await;
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let (cs, bs) = (c.clone(), barrier.clone());
+            let sweeper = tokio::spawn(async move {
+                bs.wait().await;
+                cs.sweep_expired("claims").await.unwrap()
+            });
+            let (cp, bp) = (c.clone(), barrier.clone());
+            let putter = tokio::spawn(async move {
+                bp.wait().await;
+                for i in 0..KEYS {
+                    cp.put("claims", &format!("k{i}"), format!("fresh-{round}"), 0)
+                        .await
+                        .unwrap();
+                    tokio::task::yield_now().await;
+                }
+            });
+            sweeper.await.unwrap();
+            putter.await.unwrap();
+
+            for i in 0..KEYS {
+                assert_eq!(
+                    c.get("claims", &format!("k{i}")).await.unwrap(),
+                    Some(format!("fresh-{round}")),
+                    "round {round}: fresh re-put of k{i} was deleted by a concurrent sweep"
+                );
+            }
+        }
     }
 
     /// ttl_ms = 0 means never expires — the session cache and the request store
